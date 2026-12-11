@@ -1,0 +1,13 @@
+[package]
+name = "rawst-link"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room Rust client for the Fujifilm X RAW Studio camera protocol: send RAF files and settings over PTP, receive converted JPEG/TIFF."
+license = "MIT"
+
+[dependencies]
+rusb = "0.9"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

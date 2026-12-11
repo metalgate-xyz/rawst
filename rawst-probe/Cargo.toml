@@ -1,0 +1,15 @@
+[package]
+name = "rawst-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware probe for the Fujifilm X RAW Studio camera protocol: runs the open, upload, settings, preview, and conversion phases, logging wire evidence for the open reverse-engineering questions."
+license = "MIT"
+
+[dependencies]
+rawst-link = { path = "../rawst-link" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "rawst-probe"
+path = "src/main.rs"

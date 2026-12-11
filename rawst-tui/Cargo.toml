@@ -1,0 +1,20 @@
+[package]
+name = "rawst-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal UI for rawst-link: pick RAF files, edit conversion settings, convert on-camera, save the result."
+license = "MIT"
+
+[[bin]]
+name = "rawst-tui"
+path = "src/main.rs"
+
+[dependencies]
+rawst-link = { path = "../rawst-link" }
+ratatui = "0.30"
+crossterm = "0.29"
+# Chafa (the crate's default image-to-unicode backend) needs a system C
+# library; without any chafa feature the crate falls back to a pure-Rust
+# halfblocks encoder and still supports sixel/kitty/iterm2 protocols.
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+image = "0.25"
