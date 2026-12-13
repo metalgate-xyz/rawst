@@ -285,19 +285,18 @@ impl Effect {
 }
 
 /// D-Range priority (profile cell 7), the caps element WideDynamicRange.
-/// Wire codes 0/1/2/3, copied verbatim both directions, from the X RAW
-/// Studio binary's own value table; the names come from the tables its
-/// captures produced (fujicli, libfuji, ExifTool DRangePriorityAuto).
-/// Auto is bank-property only (0xD191 value 0x8000) and has no profile
-/// code; Plus pairs with DR 800 on HDR-capable bodies.
+/// Wire codes 0/1/2/3, copied verbatim both directions; 0-2 from the
+/// X RAW Studio binary's own value table, 3 named by the camera menus
+/// (X-T4/X-T5: Off, Weak, Strong, Auto), where Auto lets the camera
+/// choose Weak or Strong at capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DRangePriority {
     #[default]
     Off,
     Weak,
     Strong,
-    /// Only honored on bodies that pair it with DR 800 (HDR800+).
-    Plus,
+    /// The camera picks Weak or Strong itself.
+    Auto,
 }
 
 impl DRangePriority {
@@ -306,7 +305,7 @@ impl DRangePriority {
             DRangePriority::Off => 0,
             DRangePriority::Weak => 1,
             DRangePriority::Strong => 2,
-            DRangePriority::Plus => 3,
+            DRangePriority::Auto => 3,
         }
     }
 
@@ -314,7 +313,7 @@ impl DRangePriority {
         match v {
             1 => DRangePriority::Weak,
             2 => DRangePriority::Strong,
-            3 => DRangePriority::Plus,
+            3 => DRangePriority::Auto,
             _ => DRangePriority::Off,
         }
     }

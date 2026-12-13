@@ -8,7 +8,7 @@
 //!
 //! 1 ShootingCondition (2 in every capture), 2 FileType, 3 ImageSize,
 //! 4 ImageQuality, 5 ExposureBias (EV*1000), 6 DynamicRange,
-//! 7 DRangePriority (0 Off, 1 Weak, 2 Strong, 3 Plus), 8 FilmSim,
+//! 7 DRangePriority (0 Off, 1 Weak, 2 Strong, 3 Auto), 8 FilmSim,
 //! 9 GrainEffect+Size, 10 ColorChrome, 11 white-balance source (1 as-shot,
 //! 2 use cell 12), 12 white-balance mode, 13 WB shift R, 14 WB shift B,
 //! 15 Kelvin, 16 HighlightTone, 17 ShadowTone, 18 Color, 19 Sharpness
@@ -633,9 +633,9 @@ mod tests {
         assert!(base.digital_teleconv_on);
         assert_eq!(base.portrait_enhancer, PortraitEnhancer::Medium);
         // Stepping each through apply_settings writes back the wire
-        // domain: 3 for Plus, dial x10, 2 for off, 4 for Hard.
+        // domain: 3 for Auto, dial x10, 2 for off, 4 for Hard.
         let mut new = base;
-        new.d_range_priority = DRangePriority::Plus;
+        new.d_range_priority = DRangePriority::Auto;
         new.mono_warm_cool = -9;
         new.digital_teleconv_on = false;
         new.portrait_enhancer = PortraitEnhancer::Hard;
@@ -647,7 +647,7 @@ mod tests {
         // A decoded view re-reads identically: the round trip is
         // closed on the wire values, not the dial-scale fields.
         let back = read_settings(&p);
-        assert_eq!(back.d_range_priority, DRangePriority::Plus);
+        assert_eq!(back.d_range_priority, DRangePriority::Auto);
         assert_eq!(back.mono_warm_cool, -9);
         assert!(!back.digital_teleconv_on);
         assert_eq!(back.portrait_enhancer, PortraitEnhancer::Hard);

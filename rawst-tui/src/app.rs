@@ -720,7 +720,7 @@ const DR_PRIORITY: [(&str, DRangePriority); 4] = [
     ("Off", DRangePriority::Off),
     ("Weak", DRangePriority::Weak),
     ("Strong", DRangePriority::Strong),
-    ("Plus", DRangePriority::Plus),
+    ("Auto", DRangePriority::Auto),
 ];
 
 const PORTRAIT: [(&str, PortraitEnhancer); 4] = [
