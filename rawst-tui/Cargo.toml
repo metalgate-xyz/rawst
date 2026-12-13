@@ -18,3 +18,4 @@ crossterm = "0.29"
 # halfblocks encoder and still supports sixel/kitty/iterm2 protocols.
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = "0.25"
+fuzzy-matcher = "0.3.7"

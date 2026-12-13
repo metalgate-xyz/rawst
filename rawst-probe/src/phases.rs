@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rawst_link::ops;
 use rawst_link::profile::{
-    self, Profile, CELL_BLACK_IMAGE_TONE, CELL_DYNAMIC_RANGE, CELL_EXPOSURE_BIAS,
+    self, Profile, CELL_DYNAMIC_RANGE, CELL_EXPOSURE_BIAS, CELL_MONO_WARM_COOL,
     CELL_FILE_TYPE, CELL_IMAGE_QUALITY, CELL_NOISE_REDUCTION, CELL_PORTRAIT_ENHANCER,
 };
 use rawst_link::usb;
@@ -234,9 +234,10 @@ impl Probe {
     }
 
     /// Phase 11: sentinel read-back. Writes one distinctive value at a
-    /// time into each hardware-unverified cell (BlackImageTone,
-    /// PortraitEnhancer, ExposureBias), reads the profile back, and
-    /// logs whether the camera kept, changed, or zeroed the value.
+    /// time into each cell whose read-back behavior on this body is
+    /// unknown (mono warm-cool, PortraitEnhancer, ExposureBias),
+    /// reads the profile back, and logs whether the camera kept,
+    /// changed, or zeroed the value.
     /// Plain property I/O: no conversion is triggered. The as-shot
     /// profile is restored at the end. One value per attempt,
     /// safest first: benign values before risky ones.
@@ -249,7 +250,7 @@ impl Probe {
         // of 100/3 milli-EV are legal. +333 is one 1/3-stop, +1000 one
         // full stop, both inside the X-T5's advertised -2..+3 EV range.
         let probes: [(&str, usize, Vec<i32>); 3] = [
-            ("black_image_tone", CELL_BLACK_IMAGE_TONE, vec![1, 2]),
+            ("mono_warm_cool", CELL_MONO_WARM_COOL, vec![10, 20]),
             ("portrait_enhancer", CELL_PORTRAIT_ENHANCER, vec![1]),
             ("exposure_bias", CELL_EXPOSURE_BIAS, vec![333, 1000]),
         ];

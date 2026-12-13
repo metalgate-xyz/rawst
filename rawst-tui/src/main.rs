@@ -119,6 +119,53 @@ fn handle_key(
     cmd_tx: &mpsc::Sender<WorkerCommand>,
     key: &event::KeyEvent,
 ) {
+    // While the file pane's `/` filter is open, every key feeds it:
+    // characters and Backspace edit the text, Up/Down and Enter act
+    // within the matches, Esc closes it.
+    if app.file_filter.is_some() {
+        match key.code {
+            KeyCode::Enter => {
+                app.activate_file();
+                if app.file_filter.is_none() {
+                    auto_preview(app, cmd_tx);
+                }
+            }
+            KeyCode::Esc => app.close_file_filter(),
+            KeyCode::Backspace => {
+                if let Some(f) = app.file_filter.as_mut() {
+                    if f.text.is_empty() {
+                        // Backspace on an empty query closes the
+                        // filter, like Esc.
+                        app.close_file_filter();
+                    } else {
+                        f.backspace(&app.entries);
+                    }
+                }
+            }
+            KeyCode::Up => {
+                app.move_selection(-1);
+                auto_preview(app, cmd_tx);
+            }
+            KeyCode::Down => {
+                app.move_selection(1);
+                auto_preview(app, cmd_tx);
+            }
+            // Ctrl+C stays the force-quit at any moment, including
+            // mid-typing; every other character feeds the query.
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
+                app.quit = true;
+            }
+            KeyCode::Char(c) => {
+                if let Some(f) = app.file_filter.as_mut() {
+                    f.push(c, &app.entries);
+                }
+                app.selected = 0;
+            }
+            _ => {}
+        }
+        return;
+    }
+
     // While the `/` prompt is open, every key feeds it: characters and
     // Backspace edit the text, Enter applies, Esc cancels, and nothing
     // else moves the panes.
@@ -199,15 +246,16 @@ fn handle_key(
             app.reset_all();
         }
         KeyCode::Char('o') | KeyCode::Char('O') => app.set_output_dir(),
-        KeyCode::Char('/') => {
-            if let Focus::Settings = app.focus {
+        KeyCode::Char('/') => match app.focus {
+            Focus::Settings => {
                 if connected && !settings_ui.open_prompt(&app.settings) {
                     // A row with no plain-number form; say so rather
                     // than silently ignoring the key.
                     app.warning = Some(("no typed value for this row".to_string(), Instant::now()));
                 }
             }
-        }
+            Focus::Files => app.open_file_filter(),
+        },
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Up => match app.focus {
             Focus::Files => {

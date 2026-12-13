@@ -8,20 +8,33 @@
 //!
 //! 1 ShootingCondition (2 in every capture), 2 FileType, 3 ImageSize,
 //! 4 ImageQuality, 5 ExposureBias (EV*1000), 6 DynamicRange,
-//! 7 DRangePriority (encoding unverified: never written here), 8 FilmSim,
+//! 7 DRangePriority (0 Off, 1 Weak, 2 Strong, 3 Plus), 8 FilmSim,
 //! 9 GrainEffect+Size, 10 ColorChrome, 11 white-balance source (1 as-shot,
 //! 2 use cell 12), 12 white-balance mode, 13 WB shift R, 14 WB shift B,
 //! 15 Kelvin, 16 HighlightTone, 17 ShadowTone, 18 Color, 19 Sharpness
 //! (all signed x10), 20 NoiseReduction (code table), 21 LensModulationOpt,
-//! 22 ColorSpace, 23 BlackImageTone (values unverified on hardware),
-//! 24 SmoothSkin, 25 ColorChromeBlue, 26 MonochromaticColor magenta-green
-//! (x10), 27 Clarity (x10), 28 DigitalTeleConv (candidate identity),
-//! 29 PortraitEnhancer (values unverified on hardware; hosts write 0).
+//! 22 ColorSpace, 23 WarmAdjust (the warm-cool mono color axis, signed
+//! dial x10: range ±9 on X-T3-era bodies, ±18 on newer), 24 SmoothSkin,
+//! 25 ColorChromeBlue, 26 MonochromaticColor
+//! magenta-green (x10), 27 Clarity (x10), 28 DigitalTeleConv (1 on, 2
+//! off), 29 PortraitEnhancer (1 Off, 2 Soft, 3 Medium, 4 Hard; 0 is
+//! neutral filler).
 //!
 //! In RawSettingsView the tone and color fields carry the wire value
 //! unchanged (HighlightTone cell 15 reads as +1.5), except Color,
 //! Sharpness, Clarity, and MonochromaticColor, whose grids are
 //! whole-number steps.
+//!
+//! Four fields are read-only in the reference app (confirmed in the
+//! live X RAW STUDIO): DynamicRange, DRangePriority, LensModulationOpt,
+//! and DigitalTeleConv. They render the as-shot state; the reference
+//! app refuses to edit them, and `apply_settings` implements the one
+//! guard the vendor's camera needs (the DR as-shot cap, because an
+//! above-as-shot render greens out). The TUI marks the matching rows
+//! read-only. A programmatic caller can still write these arms, but
+//! the camera's behavior for such writes matches the vendor app's
+//! judgment that they are capture settings: make them read-only in
+//! the caller too unless hardware capture proves otherwise.
 //!
 //! Camera reads are shorter than host writes (601/605/625/629 bytes have
 //! been seen; the count of physically present cells shrinks on older
@@ -30,7 +43,8 @@
 //! counting the NUL, and 30 cells.
 
 use crate::settings::{
-    ColorSpace, Effect, FilmSimulation, Grain, OutputFormat, WhiteBalance,
+    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, OutputFormat,
+    PortraitEnhancer, WhiteBalance,
 };
 use crate::{Error, Result};
 
@@ -64,15 +78,19 @@ pub const CELL_SHARPNESS: usize = 19;
 pub const CELL_NOISE_REDUCTION: usize = 20;
 pub const CELL_LENS_MODULATION: usize = 21;
 pub const CELL_COLOR_SPACE: usize = 22;
+/// The warm-cool mono color axis, signed x10; X RAW Studio's own
+/// getters expose it under both the legacy name BlackImageTone and
+/// WarmAdjust.
+pub const CELL_MONO_WARM_COOL: usize = 23;
 pub const CELL_SMOOTH_SKIN: usize = 24;
 pub const CELL_COLOR_CHROME_BLUE: usize = 25;
 pub const CELL_MONO_GREEN_MAGENTA: usize = 26;
 pub const CELL_CLARITY: usize = 27;
+/// 1 on, 2 off, confirmed against the X RAW Studio binary's value
+/// table.
 pub const CELL_DIGITAL_TELECONV: usize = 28;
-/// Value domain unverified on hardware; nothing here writes or reads it
-/// as a setting.
-pub const CELL_BLACK_IMAGE_TONE: usize = 23;
-/// Hosts write 0; value domain unverified on hardware.
+/// Portrait enhancer: 1 Off, 2 Soft, 3 Medium, 4 Hard; 0 is neutral
+/// filler that hosts and short camera reads carry.
 pub const CELL_PORTRAIT_ENHANCER: usize = 29;
 
 /// IOPCode used when no camera profile supplies one (an X-T30's).
@@ -279,15 +297,16 @@ pub fn read_settings(profile: &Profile) -> RawSettingsView {
     };
     RawSettingsView {
         shooting_condition: cell(CELL_SHOOTING_CONDITION),
-        file_type: OutputFormat::from_wire_lenient(cell(CELL_FILE_TYPE)),
+        file_type: OutputFormat::from_wire_or_default(cell(CELL_FILE_TYPE)),
         image_size: cell(CELL_IMAGE_SIZE),
         image_quality: cell(CELL_IMAGE_QUALITY),
         exposure_bias_milli_ev: cell(CELL_EXPOSURE_BIAS),
         dynamic_range: cell(CELL_DYNAMIC_RANGE),
-        film_simulation: FilmSimulation::from_wire_lenient(cell(CELL_FILM_SIMULATION)),
+        d_range_priority: DRangePriority::from_wire_or_default(cell(CELL_DRANGE_PRIORITY)),
+        film_simulation: FilmSimulation::from_wire_or_default(cell(CELL_FILM_SIMULATION)),
         grain: Grain::from_wire(cell(CELL_GRAIN_EFFECT)),
         wb_source,
-        white_balance: WhiteBalance::from_wire_lenient(cell(CELL_WB_MODE)),
+        white_balance: WhiteBalance::from_wire_or_default(cell(CELL_WB_MODE)),
         wb_shift_r: cell(CELL_WB_SHIFT_R),
         wb_shift_b: cell(CELL_WB_SHIFT_B),
         color_temperature: cell(CELL_WB_COLOR_TEMP),
@@ -298,12 +317,14 @@ pub fn read_settings(profile: &Profile) -> RawSettingsView {
         noise_reduction: noise_reduction_from_wire(cell(CELL_NOISE_REDUCTION)),
         lens_modulation_on: cell(CELL_LENS_MODULATION) == 1,
         color_space: if cell(CELL_COLOR_SPACE) == 2 { ColorSpace::AdobeRgb } else { ColorSpace::Srgb },
-        smooth_skin: Effect::from_wire_lenient_1based(cell(CELL_SMOOTH_SKIN)),
-        color_chrome: Effect::from_wire_lenient_1based(cell(CELL_COLOR_CHROME)),
-        color_chrome_blue: Effect::from_wire_lenient_1based(cell(CELL_COLOR_CHROME_BLUE)),
+        smooth_skin: Effect::from_wire_or_default_1based(cell(CELL_SMOOTH_SKIN)),
+        color_chrome: Effect::from_wire_or_default_1based(cell(CELL_COLOR_CHROME)),
+        color_chrome_blue: Effect::from_wire_or_default_1based(cell(CELL_COLOR_CHROME_BLUE)),
+        mono_warm_cool: cell(CELL_MONO_WARM_COOL) / 10,
         mono_green_magenta: cell(CELL_MONO_GREEN_MAGENTA) / 10,
         clarity: cell(CELL_CLARITY) / 10,
         digital_teleconv_on: cell(CELL_DIGITAL_TELECONV) == 1,
+        portrait_enhancer: PortraitEnhancer::from_wire_or_default(cell(CELL_PORTRAIT_ENHANCER)),
     }
 }
 
@@ -318,6 +339,7 @@ pub struct RawSettingsView {
     pub image_quality: i32,
     pub exposure_bias_milli_ev: i32,
     pub dynamic_range: i32,
+    pub d_range_priority: DRangePriority,
     pub film_simulation: FilmSimulation,
     pub grain: Grain,
     pub wb_source: WhiteBalanceSource,
@@ -338,9 +360,12 @@ pub struct RawSettingsView {
     pub smooth_skin: Effect,
     pub color_chrome: Effect,
     pub color_chrome_blue: Effect,
+    /// Warm-cool mono color axis, whole steps of the signed x10 cell.
+    pub mono_warm_cool: i32,
     pub mono_green_magenta: i32,
     pub clarity: i32,
     pub digital_teleconv_on: bool,
+    pub portrait_enhancer: PortraitEnhancer,
 }
 
 /// Which white balance the conversion uses: the RAF's own, or the mode
@@ -375,8 +400,7 @@ pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32> {
 /// Write the cells where `new` differs from `base` into `profile`,
 /// leaving every other byte untouched. A requested dynamic range above
 /// the RAF's as-shot value is capped to the as-shot value (higher values
-/// render with a green cast). The D-range-priority cell is never written:
-/// no verified encoding exists for it. The shooting-condition, image-size,
+/// render with a green cast). The shooting-condition, image-size,
 /// and image-quality cells are never written either: they are the
 /// camera's own choices, not host settings, and patch-in-place already
 /// preserves them. A dynamic-range request that is not 100/200/400 is
@@ -404,6 +428,9 @@ pub fn apply_settings(
             _ => new.dynamic_range,
         };
         set(profile, CELL_DYNAMIC_RANGE, capped)?;
+    }
+    if new.d_range_priority != base.d_range_priority {
+        set(profile, CELL_DRANGE_PRIORITY, new.d_range_priority.wire())?;
     }
     if new.film_simulation != base.film_simulation {
         set(profile, CELL_FILM_SIMULATION, new.film_simulation.wire())?;
@@ -468,6 +495,9 @@ pub fn apply_settings(
     if new.color_chrome_blue != base.color_chrome_blue {
         set(profile, CELL_COLOR_CHROME_BLUE, new.color_chrome_blue.wire_1based())?;
     }
+    if new.mono_warm_cool != base.mono_warm_cool {
+        set(profile, CELL_MONO_WARM_COOL, new.mono_warm_cool * 10)?;
+    }
     if new.mono_green_magenta != base.mono_green_magenta {
         set(profile, CELL_MONO_GREEN_MAGENTA, new.mono_green_magenta * 10)?;
     }
@@ -476,6 +506,9 @@ pub fn apply_settings(
     }
     if new.digital_teleconv_on != base.digital_teleconv_on {
         set(profile, CELL_DIGITAL_TELECONV, if new.digital_teleconv_on { 1 } else { 2 })?;
+    }
+    if new.portrait_enhancer != base.portrait_enhancer {
+        set(profile, CELL_PORTRAIT_ENHANCER, new.portrait_enhancer.wire())?;
     }
     Ok(())
 }
@@ -579,6 +612,60 @@ mod tests {
         new.dynamic_range = 400;
         apply_settings(&mut p, &new, &base, "X-T30").unwrap();
         assert_eq!(p.cell(CELL_DYNAMIC_RANGE), Some(100));
+    }
+
+    #[test]
+    fn new_setting_cells_decode_and_round_trip() {
+        // The four cells the TUI's new rows ride on: 7 D-Range
+        // priority, 23 warm-cool (dial = wire/10), 28 teleconverter,
+        // 29 portrait enhancer. The 629-byte capture carries them all
+        // physically; a 3 as-shot value additionally proves the wired
+        // portrait code off the neutral filler 0.
+        let raw = fixture("xt5_d185_2.bin");
+        let mut p = Profile::parse(&raw).unwrap();
+        p.set_cell(CELL_DRANGE_PRIORITY, 2).unwrap();
+        p.set_cell(CELL_MONO_WARM_COOL, 70).unwrap();
+        p.set_cell(CELL_DIGITAL_TELECONV, 1).unwrap();
+        p.set_cell(CELL_PORTRAIT_ENHANCER, 3).unwrap();
+        let base = read_settings(&p);
+        assert_eq!(base.d_range_priority, DRangePriority::Strong);
+        assert_eq!(base.mono_warm_cool, 7, "wire 70 decodes as dial +7");
+        assert!(base.digital_teleconv_on);
+        assert_eq!(base.portrait_enhancer, PortraitEnhancer::Medium);
+        // Stepping each through apply_settings writes back the wire
+        // domain: 3 for Plus, dial x10, 2 for off, 4 for Hard.
+        let mut new = base;
+        new.d_range_priority = DRangePriority::Plus;
+        new.mono_warm_cool = -9;
+        new.digital_teleconv_on = false;
+        new.portrait_enhancer = PortraitEnhancer::Hard;
+        apply_settings(&mut p, &new, &base, "X-T5").unwrap();
+        assert_eq!(p.cell(CELL_DRANGE_PRIORITY), Some(3));
+        assert_eq!(p.cell(CELL_MONO_WARM_COOL), Some(-90));
+        assert_eq!(p.cell(CELL_DIGITAL_TELECONV), Some(2));
+        assert_eq!(p.cell(CELL_PORTRAIT_ENHANCER), Some(4));
+        // A decoded view re-reads identically: the round trip is
+        // closed on the wire values, not the dial-scale fields.
+        let back = read_settings(&p);
+        assert_eq!(back.d_range_priority, DRangePriority::Plus);
+        assert_eq!(back.mono_warm_cool, -9);
+        assert!(!back.digital_teleconv_on);
+        assert_eq!(back.portrait_enhancer, PortraitEnhancer::Hard);
+    }
+
+    #[test]
+    fn short_read_decodes_absent_new_cells_as_defaults() {
+        // A 601-byte read stops at cell 22: warm-cool, teleconverter,
+        // and portrait enhancer are not physically present, so the
+        // view carries the filler decode rather than a camera value.
+        let raw = fixture("xt5_d185_initial.bin");
+        let p = Profile::parse(&raw).unwrap();
+        assert_eq!(p.cell_count(), 23);
+        let view = read_settings(&p);
+        assert_eq!(view.d_range_priority, DRangePriority::Off);
+        assert_eq!(view.mono_warm_cool, 0);
+        assert!(!view.digital_teleconv_on);
+        assert_eq!(view.portrait_enhancer, PortraitEnhancer::Off);
     }
 
     #[test]

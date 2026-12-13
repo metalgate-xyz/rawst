@@ -156,7 +156,7 @@ no runtime download, no file the user must install.
 
 ## Material: what the pane draws and how the XML drives it
 
-The pane has 20 rows (app.rs `SettingsUi::new()`). Mapping to the XML
+The pane has 25 rows (app.rs `SettingsUi::new()`). Mapping to the XML
 and to variant-aware behavior:
 
 | Pane row | XML element | Variant handling the TUI must apply |
@@ -197,11 +197,15 @@ gates the Large sizes), WBColorTemp (Std2 replaces the 31-preset
 list with free-kelvin min/max), and WBShift_RB (no map at all: true
 stores fixed ±9 limits).
 
+| D-Range priority | WideDynamicRange | fixed Off/Weak/Strong/Plus (0/1/2/3) when true; true on 29 groups, false on 7 (X-T2, XPro2, both Gfx, X100F, X-T20, X-E3) |
+| Portrait enhancer | PortraitEnhancer | fixed Off/Soft/Medium/Hard (1/2/3/4) when true; true on only X-M5Config1 and X-T30IIIConfig1 |
+| Mono warm-cool | MonochromaticColor / BlackImageTone | one axis, two element names by era: BlackImageTone (4 groups, ±9 dial) is the legacy name, MonochromaticColor (24 groups, ±18) the modern one; no group carries both true. Row shows on either, clamp by which element fired, wire is dial x10 |
+| Mono magenta-green | MonochromaticColor | fixed -18..+18 when true; absent on every BlackImageTone-era body (the axis ships only with the modern element) |
+| Teleconverter | DigitalTeleConv | On/Off toggle when true; the type attribute (Std2/Std3) carries no value-list difference (the binary's table holds exactly ON(1)/OFF(2)) |
+
 Rows the XML carries but the pane does not draw: MonochromaticColor,
-HDR, CustomSetting, Rating, PortraitEnhancer, Battery, WideDRange,
-ImageSize, ImageQuality, PreviewImage. DigitalTeleConv (Std2 on X-T5,
-Std3 only on GFX100RF) has no pane row either, though the profile
-carries the cell. No pane change for any of them; if a row is added
+HDR, CustomSetting, Rating, Battery, ImageSize, ImageQuality,
+PreviewImage. No pane change for any of them; if a row is added
 later, its variant rules belong in the table above first.
 
 ## Tests

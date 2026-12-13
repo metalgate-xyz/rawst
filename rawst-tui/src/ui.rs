@@ -101,27 +101,42 @@ fn draw_preview(app: &mut App, f: &mut Frame, area: Rect) {
 }
 
 fn draw_files(app: &mut App, f: &mut Frame, area: Rect) {
-    let title = format!(" Files: {} ", app.dir.display());
+    // While a filter is open the query lives on the status line; the
+    // title keeps only the directory.
+    let title = Line::raw(format!(" Files: {} ", app.dir.display()));
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)
         .border_style(pane_border(app, Focus::Files));
 
-    let items: Vec<ListItem> = app
-        .entries
-        .iter()
-        .map(|(name, is_dir)| {
-            let body = if *is_dir {
-                format!("{name}/")
-            } else {
-                name.clone()
-            };
-            ListItem::new(body)
-        })
-        .collect();
+    // With a filter open the pane lists only its matches, in the
+    // filter's ranked order; the cursor indexes that list.
+    let items: Vec<ListItem> = match &app.file_filter {
+        Some(filter) => filter
+            .matches
+            .iter()
+            .filter_map(|i| app.entries.get(*i))
+            .map(|(name, is_dir)| {
+                let body = if *is_dir { format!("{name}/") } else { name.clone() };
+                ListItem::new(body)
+            })
+            .collect(),
+        None => app
+            .entries
+            .iter()
+            .map(|(name, is_dir)| {
+                let body = if *is_dir { format!("{name}/") } else { name.clone() };
+                ListItem::new(body)
+            })
+            .collect(),
+    };
 
     let mut state = ListState::default();
-    state.select(Some(app.selected));
+    state.select(if app.file_filter.is_some() || !app.entries.is_empty() {
+        Some(app.selected)
+    } else {
+        None
+    });
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
@@ -142,7 +157,16 @@ fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, are
             } else {
                 "  "
             };
-            Line::from(format!("{marker}{:<20} {}", row.label, value))
+            let text = format!("{marker}{:<20} {}", row.label, value);
+            // Read-only rows render darker than the rest: they show
+            // the as-shot state and refuse edits, so the dim color
+            // warns before a keypress does.
+            let style = if row.read_only {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            Line::styled(text, style)
         })
         .collect();
 
@@ -187,6 +211,19 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
         f.render_widget(para, area);
         return;
     }
+    // An open file filter takes the line, same as the settings prompt:
+    // the typed query with a block cursor so the search state is
+    // unmistakable.
+    if let Some(filter) = &app.file_filter {
+        let span = format!(
+            " find: {}▏(Enter: open, Esc: cancel)",
+            filter.text,
+        );
+        let para = Paragraph::new(span).style(Style::default().fg(Color::Cyan));
+        f.render_widget(para, area);
+        return;
+    }
+
     // The `/` prompt takes the line: the row's label, the typed text,
     // and a cursor.
     if let Some(prompt) = &settings_ui.prompt {
@@ -244,7 +281,13 @@ pub fn handle_mouse(
             if let Some(area) = app.files_area {
                 if area.contains((col, row).into()) {
                     app.focus = Focus::Files;
-                    if let Some(i) = click_index(area, row, app.entries.len()) {
+                    // With a filter open the pane shows its matches, so
+                    // a click picks from the match list.
+                    let len = app
+                        .file_filter
+                        .as_ref()
+                        .map_or(app.entries.len(), |f| f.matches.len());
+                    if let Some(i) = click_index(area, row, len) {
                         app.selected = i;
                         app.activate_file();
                         // Selecting with the mouse previews like the keyboard.

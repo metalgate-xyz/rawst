@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use rawst_link::profile::RawSettingsView;
 use rawst_link::settings::{
-    ColorSpace, Effect, FilmSimulation, Grain, OutputFormat, WB_KELVIN_PRESETS, WhiteBalance,
-    KELVIN_MAX, KELVIN_MIN,
+    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer,
+    WB_KELVIN_PRESETS, WhiteBalance, KELVIN_MAX, KELVIN_MIN,
 };
 use rawst_link::WhiteBalanceSource;
 use image::DynamicImage;
@@ -230,6 +230,58 @@ pub enum Focus {
     Settings,
 }
 
+/// The open fuzzy filter over the file pane: the typed text and the
+/// indices into `entries` that match it, best match first. The cursor
+/// (`App::selected`) moves within the matches while the filter is
+/// open; Enter activates, Esc closes.
+#[derive(Debug, Clone)]
+pub struct FileFilter {
+    pub text: String,
+    /// Indices into `App::entries`, sorted best-match first.
+    pub matches: Vec<usize>,
+}
+
+impl FileFilter {
+    /// Compute the matches for `text` over `entries`: every entry the
+    /// skim matcher accepts, best score first, directories keeping
+    /// their lead over files (the pane's own sort order).
+    pub fn new(text: &str, entries: &[(String, bool)]) -> Self {
+        if text.is_empty() {
+            return Self { text: String::new(), matches: (0..entries.len()).collect() };
+        }
+        use fuzzy_matcher::skim::SkimMatcherV2;
+        use fuzzy_matcher::FuzzyMatcher;
+        let matcher = SkimMatcherV2::default().ignore_case();
+        let mut matches: Vec<(usize, i64)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, _))| {
+                matcher.fuzzy_match(name, text).map(|score| (i, score))
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| match (entries[a.0].1, entries[b.0].1) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => entries[a.0].cmp(&entries[b.0]),
+            })
+        });
+        Self { text: text.to_string(), matches: matches.into_iter().map(|(i, _)| i).collect() }
+    }
+
+    /// Extend the filter text and recompute the matches.
+    pub fn push(&mut self, c: char, entries: &[(String, bool)]) {
+        self.text.push(c);
+        self.matches = Self::new(&self.text, entries).matches;
+    }
+
+    /// Drop the last typed character and recompute the matches.
+    pub fn backspace(&mut self, entries: &[(String, bool)]) {
+        self.text.pop();
+        self.matches = Self::new(&self.text, entries).matches;
+    }
+}
+
 /// Everything the event loop reads and mutates.
 pub struct App {
     /// Directory currently listed in the file picker.
@@ -261,6 +313,8 @@ pub struct App {
     /// Refused-operation notice ("camera busy"): shown for a couple of
     /// seconds after a preview or convert request was rejected.
     pub warning: Option<(String, Instant)>,
+    /// The open `/` file filter, when the file pane is being searched.
+    pub file_filter: Option<FileFilter>,
     /// Rendered pane rectangles, updated each frame for mouse hit testing.
     pub files_area: Option<ratatui::layout::Rect>,
     pub settings_area: Option<ratatui::layout::Rect>,
@@ -285,6 +339,7 @@ impl App {
             quit: false,
             show_force_hint: false,
             warning: None,
+            file_filter: None,
             files_area: None,
             settings_area: None,
         };
@@ -309,23 +364,60 @@ impl App {
         entries.insert(0, ("..".to_string(), true));
         self.entries = entries;
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        // An open filter's match indices point into the old listing;
+        // recompute against the new one.
+        if let Some(f) = &mut self.file_filter {
+            *f = FileFilter::new(&f.text, &self.entries);
+            self.selected = self.selected.min(f.matches.len().saturating_sub(1));
+        }
     }
 
     pub fn move_selection(&mut self, delta: i32) {
-        if self.entries.is_empty() {
+        let len = self.file_filter.as_ref().map_or(self.entries.len(), |f| f.matches.len());
+        if len == 0 {
             return;
         }
-        let len = self.entries.len() as i32;
+        let len = len as i32;
         let next = (self.selected as i32 + delta).rem_euclid(len);
         self.selected = next as usize;
     }
 
+    /// Open the `/` fuzzy filter over the file pane; a no-op when a
+    /// filter is already open.
+    pub fn open_file_filter(&mut self) {
+        if self.file_filter.is_none() {
+            self.file_filter = Some(FileFilter::new("", &self.entries));
+            self.selected = 0;
+        }
+    }
+
+    /// Close the filter, keeping the cursor on the entry it rested on
+    /// so the pane does not jump.
+    pub fn close_file_filter(&mut self) {
+        if let Some(idx) = self.file_filter.as_ref().and_then(|f| f.matches.get(self.selected)) {
+            self.selected = *idx;
+        }
+        self.file_filter = None;
+    }
+
+    /// The entry the cursor is on: the match under the cursor while a
+    /// filter is open, the plain entry otherwise.
+    pub fn visible_entry(&self) -> Option<&(String, bool)> {
+        match &self.file_filter {
+            Some(f) => f.matches.get(self.selected).and_then(|i| self.entries.get(*i)),
+            None => self.entries.get(self.selected),
+        }
+    }
+
     /// Open the selected directory, or start a preview of the selected
     /// RAF (the file pane and the preview share one highlighted file).
+    /// With a filter open, activates the match under the cursor and
+    /// closes the filter.
     pub fn activate_file(&mut self) {
-        let Some((name, is_dir)) = self.entries.get(self.selected).cloned() else {
+        let Some((name, is_dir)) = self.visible_entry().cloned() else {
             return;
         };
+        let filter_open = self.file_filter.is_some();
         if is_dir {
             let target = if name == ".." {
                 self.dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.dir.clone())
@@ -336,13 +428,20 @@ impl App {
                 self.dir = target;
                 self.selected = 0;
                 self.reload_dir();
+                // Entering a directory closes the filter: the match
+                // list belonged to the previous listing.
+                self.file_filter = None;
             }
+        } else if filter_open {
+            // A file match closes the filter and leaves the cursor on
+            // that file; the caller's auto-preview follows.
+            self.close_file_filter();
         }
     }
 
     /// Path of the highlighted RAF, when the cursor rests on one.
     pub fn selected_raf(&self) -> Option<PathBuf> {
-        let (name, is_dir) = self.entries.get(self.selected)?;
+        let (name, is_dir) = self.visible_entry()?;
         if *is_dir || !name.to_lowercase().ends_with(".raf") {
             return None;
         }
@@ -448,10 +547,17 @@ pub struct Row {
     pub label: &'static str,
     pub render: fn(&RawSettingsView, &Option<PropertyGroup>) -> String,
     pub step: fn(&mut RawSettingsView, i32, &Option<PropertyGroup>),
-    pub reset: fn(&mut RawSettingsView, &RawSettingsView),
+    /// The reset closure; None on read-only rows, which cannot be
+    /// reset (and cannot be stepped) in the first place.
+    pub reset: Option<fn(&mut RawSettingsView, &RawSettingsView)>,
     /// The `/` prompt's hooks; None on rows that do not take a plain
     /// number.
     pub typed: Option<TypedValue>,
+    /// Read-only rows render the as-shot value and refuse edits: the
+    /// reference app marks DynamicRange, WideDynamicRange,
+    /// LensModulationOpt, and DigitalTeleConv read-only (capture
+    /// decisions, not conversion knobs), and the pane follows.
+    pub read_only: bool,
 }
 
 /// Restore both the WB source and the mode to their as-shot pair: the
@@ -610,6 +716,20 @@ const THREE_STEP: [(&str, Effect); 3] = [
     ("Strong", Effect::Strong),
 ];
 
+const DR_PRIORITY: [(&str, DRangePriority); 4] = [
+    ("Off", DRangePriority::Off),
+    ("Weak", DRangePriority::Weak),
+    ("Strong", DRangePriority::Strong),
+    ("Plus", DRangePriority::Plus),
+];
+
+const PORTRAIT: [(&str, PortraitEnhancer); 4] = [
+    ("Off", PortraitEnhancer::Off),
+    ("Soft", PortraitEnhancer::Soft),
+    ("Medium", PortraitEnhancer::Medium),
+    ("Hard", PortraitEnhancer::Hard),
+];
+
 const GRAIN: [(&str, Grain); 5] = [
     ("Off", Grain::Off),
     ("Weak", Grain::WeakSmall),
@@ -624,6 +744,20 @@ const FORMATS: [(&str, OutputFormat); 4] = [
     ("TIFF 16-bit", OutputFormat::Tiff16Bit),
     ("HEIF", OutputFormat::Heif),
 ];
+
+/// The warm-cool dial limit of the attached body: 18 on
+/// MonochromaticColor bodies, 9 on BlackImageTone ones (the same
+/// axis under its legacy element name). Without a group the wider
+/// limit; the camera drops what it does not honor.
+fn mono_dial_max(caps: &Option<PropertyGroup>) -> i32 {
+    if offered(caps, "MonochromaticColor") {
+        18
+    } else if offered(caps, "BlackImageTone") {
+        9
+    } else {
+        18
+    }
+}
 
 /// The capability element a row is gated on.
 fn offered(caps: &Option<PropertyGroup>, element: &str) -> bool {
@@ -776,12 +910,12 @@ impl SettingsUi {
     }
 }
 
-/// All 20 pane rows, each tagged with the capability element that
-/// gates it, in pane order.
-fn all_rows() -> Vec<(&'static str, Row)> {
+/// All 25 pane rows, each tagged with the capability element(s) that
+/// gate it, in pane order.
+fn all_rows() -> Vec<(&'static [&'static str], Row)> {
     vec![
         (
-            "FileType",
+            &["FileType"],
             Row {
                 label: "Output format",
                 render: |s, caps| {
@@ -796,12 +930,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                     let i = list.iter().position(|(_, v)| *v == s.file_type).unwrap_or(0);
                     s.file_type = list[cycle_idx(list.len(), i, d)].1;
                 },
-                reset: field_reset!(file_type),
+                reset: Some(field_reset!(file_type)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "FilmSimulation",
+            &["FilmSimulation"],
             Row {
                 label: "Film simulation",
                 render: |s, caps| {
@@ -817,12 +952,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         list.iter().position(|(_, v)| *v == s.film_simulation).unwrap_or(0);
                     s.film_simulation = list[cycle_idx(list.len(), i, d)].1;
                 },
-                reset: field_reset!(film_simulation),
+                reset: Some(field_reset!(film_simulation)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "WhiteBalance",
+            &["WhiteBalance"],
             Row {
                 label: "White balance",
                 render: |s, caps| {
@@ -858,12 +994,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         s.white_balance = list[j].1;
                     }
                 },
-                reset: wb_reset,
+                reset: Some(wb_reset),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "WBColorTemp",
+            &["WBColorTemp"],
             Row {
                 label: "Color temperature",
                 render: |s, _caps| format!("{} K", s.color_temperature),
@@ -895,7 +1032,7 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                     _ => s.color_temperature =
                         clamp(s.color_temperature + 100 * d, KELVIN_MIN, KELVIN_MAX),
                 },
-                reset: field_reset!(color_temperature),
+                reset: Some(field_reset!(color_temperature)),
                 typed: Some(TypedValue {
                     current: |s| s.color_temperature.to_string(),
                     // A typed value lands on what the body honors, the
@@ -911,44 +1048,61 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         };
                     },
                 }),
+                read_only: false,
             },
         ),
         (
-            "WBShift_RB",
+            &["WBShift_RB"],
             Row {
                 label: "WB shift R",
                 render: |s, _caps| format!("{:+}", s.wb_shift_r),
                 step: |s, d, _caps| s.wb_shift_r = clamp(s.wb_shift_r + d, -9, 9),
-                reset: field_reset!(wb_shift_r),
+                reset: Some(field_reset!(wb_shift_r)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "WBShift_RB",
+            &["WBShift_RB"],
             Row {
                 label: "WB shift B",
                 render: |s, _caps| format!("{:+}", s.wb_shift_b),
                 step: |s, d, _caps| s.wb_shift_b = clamp(s.wb_shift_b + d, -9, 9),
-                reset: field_reset!(wb_shift_b),
+                reset: Some(field_reset!(wb_shift_b)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "DynamicRange",
+            &["DynamicRange"],
             Row {
                 label: "Dynamic range",
                 render: |s, _caps| format!("{}", s.dynamic_range),
-                step: |s, d, _caps| {
-                    let opts = [100i32, 200, 400];
-                    let i = opts.iter().position(|v| *v == s.dynamic_range).unwrap_or(0);
-                    s.dynamic_range = opts[cycle_idx(3, i, d)];
-                },
-                reset: field_reset!(dynamic_range),
+                step: |_s, _d, _caps| {},
+                reset: None,
                 typed: None,
+                read_only: true,
             },
         ),
         (
-            "ExposureBias",
+            &["WideDynamicRange"],
+            Row {
+                label: "D-Range priority",
+                render: |s, _caps| {
+                    DR_PRIORITY
+                        .iter()
+                        .find(|(_, v)| *v == s.d_range_priority)
+                        .map(|(n, _)| n.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                },
+                step: |_s, _d, _caps| {},
+                reset: None,
+                typed: None,
+                read_only: true,
+            },
+        ),
+        (
+            &["ExposureBias"],
             Row {
                 label: "Exposure bias",
                 render: |s, _caps| render_ev_thirds(s.exposure_bias_milli_ev),
@@ -961,66 +1115,72 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                     let i = (i as i32 + d).clamp(0, grid.len() as i32 - 1) as usize;
                     s.exposure_bias_milli_ev = grid[i];
                 },
-                reset: field_reset!(exposure_bias_milli_ev),
+                reset: Some(field_reset!(exposure_bias_milli_ev)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "HighlightTone",
+            &["HighlightTone"],
             Row {
                 label: "Highlight tone",
                 render: |s, _caps| render_halves(s.highlight_tone),
                 step: |s, d, caps| {
                     s.highlight_tone = step_tone(s.highlight_tone, d, caps, "HighlightTone")
                 },
-                reset: field_reset!(highlight_tone),
+                reset: Some(field_reset!(highlight_tone)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "ShadowTone",
+            &["ShadowTone"],
             Row {
                 label: "Shadow tone",
                 render: |s, _caps| render_halves(s.shadow_tone),
                 step: |s, d, caps| {
                     s.shadow_tone = step_tone(s.shadow_tone, d, caps, "ShadowTone")
                 },
-                reset: field_reset!(shadow_tone),
+                reset: Some(field_reset!(shadow_tone)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "Color",
+            &["Color"],
             Row {
                 label: "Color",
                 render: |s, _caps| format!("{:+}", s.color),
                 step: |s, d, _caps| s.color = clamp(s.color + d, -4, 4),
-                reset: field_reset!(color),
+                reset: Some(field_reset!(color)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "Sharpness",
+            &["Sharpness"],
             Row {
                 label: "Sharpness",
                 render: |s, _caps| format!("{:+}", s.sharpness),
                 step: |s, d, _caps| s.sharpness = clamp(s.sharpness + d, -4, 4),
-                reset: field_reset!(sharpness),
+                reset: Some(field_reset!(sharpness)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "NoiseReduction",
+            &["NoiseReduction"],
             Row {
                 label: "Noise reduction",
                 render: |s, _caps| format!("{:+}", s.noise_reduction),
                 step: |s, d, _caps| s.noise_reduction = clamp(s.noise_reduction + d, -4, 4),
-                reset: field_reset!(noise_reduction),
+                reset: Some(field_reset!(noise_reduction)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "GrainEffect",
+            &["GrainEffect"],
             Row {
                 label: "Grain effect",
                 render: |s, caps| {
@@ -1035,12 +1195,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                     let i = list.iter().position(|(_, v)| *v == s.grain).unwrap_or(0);
                     s.grain = list[cycle_idx(list.len(), i, d)].1;
                 },
-                reset: field_reset!(grain),
+                reset: Some(field_reset!(grain)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "ChromeEffect",
+            &["ChromeEffect"],
             Row {
                 label: "Color chrome",
                 render: |s, _caps| {
@@ -1055,12 +1216,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         THREE_STEP.iter().position(|(_, v)| *v == s.color_chrome).unwrap_or(0);
                     s.color_chrome = THREE_STEP[cycle_idx(3, i, d)].1;
                 },
-                reset: field_reset!(color_chrome),
+                reset: Some(field_reset!(color_chrome)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "ColorChromeBlue",
+            &["ColorChromeBlue"],
             Row {
                 label: "Color chrome blue",
                 render: |s, _caps| {
@@ -1077,12 +1239,13 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         .unwrap_or(0);
                     s.color_chrome_blue = THREE_STEP[cycle_idx(3, i, d)].1;
                 },
-                reset: field_reset!(color_chrome_blue),
+                reset: Some(field_reset!(color_chrome_blue)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "SmoothSkinEffect",
+            &["SmoothSkinEffect"],
             Row {
                 label: "Smooth skin",
                 render: |s, _caps| {
@@ -1097,32 +1260,86 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                         THREE_STEP.iter().position(|(_, v)| *v == s.smooth_skin).unwrap_or(0);
                     s.smooth_skin = THREE_STEP[cycle_idx(3, i, d)].1;
                 },
-                reset: field_reset!(smooth_skin),
+                reset: Some(field_reset!(smooth_skin)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "Clarity",
+            &["PortraitEnhancer"],
+            Row {
+                label: "Portrait enhancer",
+                render: |s, _caps| {
+                    PORTRAIT
+                        .iter()
+                        .find(|(_, v)| *v == s.portrait_enhancer)
+                        .map(|(n, _)| n.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                },
+                step: |s, d, _caps| {
+                    let i =
+                        PORTRAIT.iter().position(|(_, v)| *v == s.portrait_enhancer).unwrap_or(0);
+                    s.portrait_enhancer = PORTRAIT[cycle_idx(4, i, d)].1;
+                },
+                reset: Some(field_reset!(portrait_enhancer)),
+                typed: None,
+                read_only: false,
+            },
+        ),
+        (
+            &["Clarity"],
             Row {
                 label: "Clarity",
                 render: |s, _caps| format!("{:+}", s.clarity),
                 step: |s, d, _caps| s.clarity = clamp(s.clarity + d, -5, 5),
-                reset: field_reset!(clarity),
+                reset: Some(field_reset!(clarity)),
                 typed: None,
+                read_only: false,
             },
         ),
         (
-            "LensModulationOpt",
+            // The warm-cool axis: MonochromaticColor bodies (dial 18),
+            // BlackImageTone bodies (the element's legacy name, dial
+            // 9). No group carries both elements true.
+            &["MonochromaticColor", "BlackImageTone"],
+            Row {
+                label: "Mono warm-cool",
+                render: |s, _caps| format!("{:+}", s.mono_warm_cool),
+                step: |s, d, caps| {
+                    let hi = mono_dial_max(caps);
+                    s.mono_warm_cool = clamp(s.mono_warm_cool + d, -hi, hi);
+                },
+                reset: Some(field_reset!(mono_warm_cool)),
+                typed: None,
+                read_only: false,
+            },
+        ),
+        (
+            &["MonochromaticColor"],
+            Row {
+                label: "Mono magenta-green",
+                render: |s, _caps| format!("{:+}", s.mono_green_magenta),
+                step: |s, d, _caps| {
+                    s.mono_green_magenta = clamp(s.mono_green_magenta + d, -18, 18)
+                },
+                reset: Some(field_reset!(mono_green_magenta)),
+                typed: None,
+                read_only: false,
+            },
+        ),
+        (
+            &["LensModulationOpt"],
             Row {
                 label: "Lens modulation",
                 render: |s, _caps| if s.lens_modulation_on { "On" } else { "Off" }.to_string(),
-                step: |s, _d, _caps| s.lens_modulation_on = !s.lens_modulation_on,
-                reset: field_reset!(lens_modulation_on),
+                step: |_s, _d, _caps| {},
+                reset: None,
                 typed: None,
+                read_only: true,
             },
         ),
         (
-            "ColorSpace",
+            &["ColorSpace"],
             Row {
                 label: "Color space",
                 render: |s, _caps| {
@@ -1133,8 +1350,20 @@ fn all_rows() -> Vec<(&'static str, Row)> {
                     s.color_space =
                         if s.color_space == ColorSpace::AdobeRgb { ColorSpace::Srgb } else { ColorSpace::AdobeRgb }
                 },
-                reset: field_reset!(color_space),
+                reset: Some(field_reset!(color_space)),
                 typed: None,
+                read_only: false,
+            },
+        ),
+        (
+            &["DigitalTeleConv"],
+            Row {
+                label: "Teleconverter",
+                render: |s, _caps| if s.digital_teleconv_on { "On" } else { "Off" }.to_string(),
+                step: |_s, _d, _caps| {},
+                reset: None,
+                typed: None,
+                read_only: true,
             },
         ),
     ]
@@ -1145,7 +1374,7 @@ fn all_rows() -> Vec<(&'static str, Row)> {
 fn rows_for(caps: &Option<PropertyGroup>) -> Vec<Row> {
     all_rows()
         .into_iter()
-        .filter(|(element, _)| offered(caps, element))
+        .filter(|(elements, _)| elements.iter().any(|e| offered(caps, e)))
         .map(|(_, row)| row)
         .collect()
 }
@@ -1180,6 +1409,9 @@ impl SettingsUi {
 
     pub fn step(&self, settings: &mut RawSettingsView, dir: i32) {
         let Some(row) = self.rows.get(self.selected) else { return };
+        if row.read_only {
+            return;
+        }
         (row.step)(settings, dir, &self.caps);
     }
 
@@ -1190,7 +1422,12 @@ impl SettingsUi {
     /// Restore one row to its as-shot value.
     pub fn reset_field(&self, settings: &mut RawSettingsView, as_shot: &RawSettingsView) {
         if let Some(row) = self.rows.get(self.selected) {
-            (row.reset)(settings, as_shot);
+            if row.read_only {
+                return;
+            }
+            if let Some(reset) = row.reset {
+                reset(settings, as_shot);
+            }
         }
     }
 
@@ -1217,14 +1454,81 @@ mod tests {
     }
 
     #[test]
+    fn file_filter_ranks_and_filters() {
+        let entries = vec![
+            ("..".to_string(), true),
+            ("DSCF0001.RAF".to_string(), false),
+            ("DSCF0002.JPG".to_string(), false),
+            ("xt5-raw-study".to_string(), true),
+            ("notes.txt".to_string(), false),
+        ];
+        // Empty text matches everything in pane order.
+        let f = FileFilter::new("", &entries);
+        assert_eq!(f.matches, vec![0, 1, 2, 3, 4]);
+        // Subsequence match, case-insensitive.
+        let f = FileFilter::new("XT5", &entries);
+        assert_eq!(f.matches, vec![3]);
+        let f = FileFilter::new("dscf0", &entries);
+        assert!(!f.matches.is_empty());
+        // A prefix hit on the RAF files ranks ahead of a scattered
+        // one, and ties keep pane order.
+        let f = FileFilter::new("dscf000", &entries);
+        assert_eq!(f.matches, vec![1, 2]);
+        // No match at all.
+        let f = FileFilter::new("zzz", &entries);
+        assert!(f.matches.is_empty());
+    }
+
+    #[test]
+    fn file_filter_editing_recomputes() {
+        let entries = vec![
+            ("DSCF0001.RAF".to_string(), false),
+            ("DSCF0002.RAF".to_string(), false),
+        ];
+        let mut f = FileFilter::new("", &entries);
+        assert_eq!(f.matches.len(), 2);
+        f.push('0', &entries);
+        f.push('1', &entries);
+        assert_eq!(f.matches, vec![0], "01 hits only DSCF0001");
+        f.backspace(&entries);
+        f.backspace(&entries);
+        assert_eq!(f.matches.len(), 2, "back to the full list");
+    }
+
+    #[test]
+    fn app_filter_lifecycle() {
+        let dir = std::env::temp_dir().join("rawst-filter-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["DSCF0001.RAF", "DSCF0002.RAF"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut app = App::new(dir.clone(), crate::preview::PreviewPane::default());
+        // reload_dir with an open filter recomputes matches.
+        app.open_file_filter();
+        if let Some(f) = app.file_filter.as_mut() {
+            f.push('2', &app.entries);
+        }
+        app.selected = 0;
+        assert_eq!(app.visible_entry().unwrap().0, "DSCF0002.RAF");
+        app.move_selection(1);
+        assert_eq!(app.selected, 0, "one match, wrap stays put");
+        // Closing keeps the cursor on the entry it rested on.
+        app.close_file_filter();
+        assert!(app.file_filter.is_none());
+        assert_eq!(app.visible_entry().unwrap().0, "DSCF0002.RAF");
+        assert_eq!(app.selected_raf().unwrap().file_name().unwrap(), "DSCF0002.RAF");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn no_caps_keeps_the_full_pane() {
         let ui = SettingsUi::new();
-        assert_eq!(ui.rows.len(), 20);
+        assert_eq!(ui.rows.len(), 25);
         let mut ui = SettingsUi::new();
-        ui.selected = 19;
+        ui.selected = 24;
         ui.set_caps(None);
-        assert_eq!(ui.rows.len(), 20);
-        assert_eq!(ui.selected, 19);
+        assert_eq!(ui.rows.len(), 25);
+        assert_eq!(ui.selected, 24);
         assert_eq!(film_list(&ui.caps).len(), 20);
         assert_eq!(format_list(&ui.caps).len(), 4);
         assert_eq!(wb_list(&ui.caps).len(), 13);
@@ -1235,7 +1539,7 @@ mod tests {
     fn x_t5_keeps_all_rows_but_filters_value_lists() {
         let mut ui = SettingsUi::new();
         ui.set_caps(x_t5_caps());
-        assert_eq!(ui.rows.len(), 20);
+        assert_eq!(ui.rows.len(), 24);
         // Std6 films, Ext2 formats, Std2 WB with both auto modes.
         assert_eq!(film_list(&ui.caps).len(), 20);
         assert_eq!(format_list(&ui.caps).len(), 4);
@@ -1253,9 +1557,15 @@ mod tests {
         {
             assert!(!labels.contains(&hidden), "{hidden} must be hidden on X-H1");
         }
-        assert_eq!(labels.len(), 15);
+        assert_eq!(labels.len(), 16);
         assert!(labels.contains(&"Highlight tone"));
         assert!(labels.contains(&"Grain effect"));
+        assert!(labels.contains(&"D-Range priority"), "WideDynamicRange is true on X-H1");
+        assert!(
+            !labels.contains(&"Mono warm-cool"),
+            "X-H1 carries neither mono element"
+        );
+        assert!(!labels.contains(&"Portrait enhancer"));
     }
 
     #[test]
@@ -1333,6 +1643,161 @@ mod tests {
         assert_eq!(s.wb_source, WhiteBalanceSource::AsShot);
     }
 
+    fn x_m5_caps() -> Option<PropertyGroup> {
+        caps::caps_for("X-M5_0100")
+    }
+
+    fn x_t3_caps() -> Option<PropertyGroup> {
+        caps::caps_for("X-T3_0100")
+    }
+
+    #[test]
+    fn d_range_priority_row_is_read_only() {
+        // WideDynamicRange is true on both the X-T5 and the X-H1, but
+        // the reference app renders this field read-only: a capture
+        // decision, not a conversion knob. The pane shows the as-shot
+        // value and refuses to step it.
+        for caps in [x_t5_caps(), x_h1_caps()] {
+            let mut ui = SettingsUi::new();
+            ui.set_caps(caps);
+            let dr_row = row(&ui, "D-Range priority");
+            let mut s = RawSettingsView::default();
+            assert_eq!(s.d_range_priority, DRangePriority::Off);
+            (dr_row.step)(&mut s, 1, &ui.caps);
+            assert_eq!(s.d_range_priority, DRangePriority::Off, "must not step");
+            assert_eq!((dr_row.render)(&s, &ui.caps), "Off");
+        }
+    }
+
+    #[test]
+    fn read_only_rows_refuse_stepping() {
+        // Dynamic range, D-Range priority, lens modulation, and
+        // teleconverter are read-only in the reference app; the pane
+        // keeps showing the as-shot value whatever the keypress.
+        let mut ui = SettingsUi::new();
+        ui.set_caps(x_t5_caps());
+        let mut s = RawSettingsView {
+            dynamic_range: 200,
+            lens_modulation_on: true,
+            digital_teleconv_on: true,
+            ..Default::default()
+        };
+        for label in ["Dynamic range", "D-Range priority", "Lens modulation", "Teleconverter"] {
+            let r = row(&ui, label);
+            let before = (r.render)(&s, &ui.caps);
+            (r.step)(&mut s, 1, &ui.caps);
+            assert_eq!((r.render)(&s, &ui.caps), before, "{label} must not change");
+        }
+        assert_eq!(s.dynamic_range, 200);
+        assert!(s.lens_modulation_on);
+        assert!(s.digital_teleconv_on);
+        assert_eq!(s.d_range_priority, DRangePriority::Off);
+    }
+
+    #[test]
+    fn portrait_enhancer_only_on_new_bodies() {
+        // The XML carries PortraitEnhancer true only on the X-M5 and
+        // X-T30III groups; older bodies do not see the row.
+        let mut ui = SettingsUi::new();
+        ui.set_caps(x_m5_caps());
+        let pe_row = row(&ui, "Portrait enhancer");
+        let mut s = RawSettingsView::default();
+        assert_eq!((pe_row.render)(&s, &ui.caps), "Off");
+        (pe_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Soft);
+        (pe_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Medium);
+        (pe_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Hard);
+        (pe_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Off);
+        for caps in [x_t5_caps(), x_h1_caps()] {
+            let mut ui = SettingsUi::new();
+            ui.set_caps(caps);
+            assert!(
+                !ui.rows.iter().any(|r| r.label == "Portrait enhancer"),
+                "row must be hidden without the element"
+            );
+        }
+    }
+
+    #[test]
+    fn mono_warm_cool_clamps_by_era() {
+        // MonochromaticColor-era bodies clamp at +-18; BlackImageTone
+        // (the element's legacy name) bodies at +-9.
+        let mut ui = SettingsUi::new();
+        ui.set_caps(x_t5_caps());
+        let wc_row = row(&ui, "Mono warm-cool");
+        let mut s = RawSettingsView { mono_warm_cool: 18, ..Default::default() };
+        (wc_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.mono_warm_cool, 18, "Std-era clamp is 18");
+        s.mono_warm_cool = -18;
+        (wc_row.step)(&mut s, -1, &ui.caps);
+        assert_eq!(s.mono_warm_cool, -18);
+        assert_eq!((wc_row.render)(&s, &ui.caps), "-18");
+
+        ui.set_caps(x_t3_caps());
+        let wc_row = row(&ui, "Mono warm-cool");
+        let mut s = RawSettingsView { mono_warm_cool: 9, ..Default::default() };
+        (wc_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.mono_warm_cool, 9, "legacy clamp is 9");
+        s.mono_warm_cool = -9;
+        (wc_row.step)(&mut s, -1, &ui.caps);
+        assert_eq!(s.mono_warm_cool, -9);
+    }
+
+    #[test]
+    fn mono_magenta_green_gates_on_monochromatic_color() {
+        // Only MonochromaticColor-era bodies have the magenta-green
+        // axis; the BlackImageTone X-T3 has the warm-cool dial but
+        // no magenta-green row.
+        let mut ui = SettingsUi::new();
+        ui.set_caps(x_t5_caps());
+        let mg_row = row(&ui, "Mono magenta-green");
+        let mut s = RawSettingsView { mono_green_magenta: 18, ..Default::default() };
+        (mg_row.step)(&mut s, 1, &ui.caps);
+        assert_eq!(s.mono_green_magenta, 18);
+        assert_eq!((mg_row.render)(&s, &ui.caps), "+18");
+
+        ui.set_caps(x_t3_caps());
+        assert!(
+            !ui.rows.iter().any(|r| r.label == "Mono magenta-green"),
+            "BlackImageTone bodies have no magenta-green axis"
+        );
+    }
+
+    #[test]
+    fn teleconverter_row_is_read_only_and_gated() {
+        // DigitalTeleConv renders the as-shot crop state; the
+        // reference app marks it read-only, so stepping is a no-op.
+        let mut ui = SettingsUi::new();
+        ui.set_caps(x_t5_caps());
+        let tc_row = row(&ui, "Teleconverter");
+        let mut s = RawSettingsView::default();
+        assert!(!s.digital_teleconv_on);
+        (tc_row.step)(&mut s, 1, &ui.caps);
+        assert!(!s.digital_teleconv_on, "must not toggle");
+        assert_eq!((tc_row.render)(&s, &ui.caps), "Off");
+        s.digital_teleconv_on = true;
+        assert_eq!((tc_row.render)(&s, &ui.caps), "On");
+
+        // Absent where the XML lacks the element.
+        ui.set_caps(x_h1_caps());
+        assert!(!ui.rows.iter().any(|r| r.label == "Teleconverter"));
+    }
+
+    #[test]
+    fn warm_cool_off_grid_as_shot_renders_untruncated() {
+        // The view carries dial units (the 1/10 of the wire cell), so
+        // an as-shot +7 renders untruncated, unlike the tone cells'
+        // old truncated storage.
+        let ui = SettingsUi::new();
+        let wc_row = row(&ui, "Mono warm-cool");
+        let s = RawSettingsView { mono_warm_cool: 7, ..Default::default() };
+        assert_eq!((wc_row.render)(&s, &ui.caps), "+7");
+    }
+
+    #[test]
     #[test]
     fn wb_std1_list_is_the_pane_list_unchanged() {
         let mut ui = SettingsUi::new();

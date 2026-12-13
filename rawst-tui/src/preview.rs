@@ -39,3 +39,12 @@ impl PreviewPane {
         self.protocol.replace_protocol(proto);
     }
 }
+
+impl Default for PreviewPane {
+    /// A non-probing pane: the halfblocks picker, no terminal query.
+    /// For tests; the app itself uses [`PreviewPane::new`].
+    fn default() -> Self {
+        let (tx, _rx) = mpsc::channel();
+        Self { picker: Picker::halfblocks(), protocol: ThreadProtocol::new(tx, None) }
+    }
+}

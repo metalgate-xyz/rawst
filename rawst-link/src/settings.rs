@@ -22,7 +22,7 @@ impl OutputFormat {
         }
     }
 
-    pub fn from_wire_lenient(v: i32) -> Self {
+    pub fn from_wire_or_default(v: i32) -> Self {
         match v {
             9 => OutputFormat::Tiff8Bit,
             11 => OutputFormat::Tiff16Bit,
@@ -85,7 +85,7 @@ impl WhiteBalance {
         }
     }
 
-    pub fn from_wire_lenient(v: i32) -> Self {
+    pub fn from_wire_or_default(v: i32) -> Self {
         match v {
             2 => WhiteBalance::Auto,
             4 => WhiteBalance::Daylight,
@@ -228,7 +228,7 @@ impl FilmSimulation {
         }
     }
 
-    pub fn from_wire_lenient(v: i32) -> Self {
+    pub fn from_wire_or_default(v: i32) -> Self {
         match v {
             1 => FilmSimulation::Provia,
             2 => FilmSimulation::Velvia,
@@ -275,11 +275,80 @@ impl Effect {
         }
     }
 
-    pub fn from_wire_lenient_1based(v: i32) -> Self {
+    pub fn from_wire_or_default_1based(v: i32) -> Self {
         match v {
             2 => Effect::Weak,
             3 => Effect::Strong,
             _ => Effect::Off,
+        }
+    }
+}
+
+/// D-Range priority (profile cell 7), the caps element WideDynamicRange.
+/// Wire codes 0/1/2/3, copied verbatim both directions, from the X RAW
+/// Studio binary's own value table; the names come from the tables its
+/// captures produced (fujicli, libfuji, ExifTool DRangePriorityAuto).
+/// Auto is bank-property only (0xD191 value 0x8000) and has no profile
+/// code; Plus pairs with DR 800 on HDR-capable bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DRangePriority {
+    #[default]
+    Off,
+    Weak,
+    Strong,
+    /// Only honored on bodies that pair it with DR 800 (HDR800+).
+    Plus,
+}
+
+impl DRangePriority {
+    pub fn wire(self) -> i32 {
+        match self {
+            DRangePriority::Off => 0,
+            DRangePriority::Weak => 1,
+            DRangePriority::Strong => 2,
+            DRangePriority::Plus => 3,
+        }
+    }
+
+    pub fn from_wire_or_default(v: i32) -> Self {
+        match v {
+            1 => DRangePriority::Weak,
+            2 => DRangePriority::Strong,
+            3 => DRangePriority::Plus,
+            _ => DRangePriority::Off,
+        }
+    }
+}
+
+/// Portrait enhancer (profile cell 29). Wire 1 Off, 2 Soft, 3 Medium,
+/// 4 Hard, from the X RAW Studio binary's own value table. Wire 0,
+/// which hosts and short camera reads carry, is neutral filler and
+/// decodes as Off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortraitEnhancer {
+    #[default]
+    Off,
+    Soft,
+    Medium,
+    Hard,
+}
+
+impl PortraitEnhancer {
+    pub fn wire(self) -> i32 {
+        match self {
+            PortraitEnhancer::Off => 1,
+            PortraitEnhancer::Soft => 2,
+            PortraitEnhancer::Medium => 3,
+            PortraitEnhancer::Hard => 4,
+        }
+    }
+
+    pub fn from_wire_or_default(v: i32) -> Self {
+        match v {
+            2 => PortraitEnhancer::Soft,
+            3 => PortraitEnhancer::Medium,
+            4 => PortraitEnhancer::Hard,
+            _ => PortraitEnhancer::Off,
         }
     }
 }
@@ -508,7 +577,7 @@ mod tests {
     #[test]
     fn white_balance_codes_round_trip_std2_modes() {
         for wb in [WhiteBalance::AutoWhite, WhiteBalance::AutoAmbience] {
-            assert_eq!(WhiteBalance::from_wire_lenient(wb.wire()), wb);
+            assert_eq!(WhiteBalance::from_wire_or_default(wb.wire()), wb);
         }
         assert_eq!(WhiteBalance::AutoWhite.wire(), 0x8020);
         assert_eq!(WhiteBalance::AutoAmbience.wire(), 0x8021);

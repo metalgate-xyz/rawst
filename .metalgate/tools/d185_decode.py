@@ -1,40 +1,34 @@
 #!/usr/bin/env python3
-"""Decode libfuji d185 fixtures to JSON slot=value lists (host order).
+"""Decode libfuji d185 fixtures to JSON cell=value lists.
 
-Host 29-slot layout (offset 0x201 + 4*i):
-  0 ShootingCondition, 1 FileType, 2 ImageSize, 3 ImageQuality,
-  4 ExposureBias, 5 DynamicRange, 6 WideDRange, 7 FilmSimulation,
-  8 GrainEffectAndSize, 9 ChromeEffect, 10 WBShootCond, 11 WhiteBalance,
-  12 WBShiftR, 13 WBShiftB, 14 WBColorTemp, 15 HighlightTone, 16 ShadowTone,
-  17 Color, 18 Sharpness, 19 NoiseReduction, 20 LensModulationOpt,
-  21 ColorSpace, 22 BlackImageTone, 23 Unknown24, 24 ColorChromeBlue,
-  25 MonochromaticColorRG, 26 Clarity, 27 DigitalTeleConv, 28 Reserved28
-Host 23-slot layout (X-T5 601-byte camera blob, from libfuji props_xh1_temp):
-  0 prop0, 1 prop1, 2 ImageSize, 3 ImageQuality, 4 ExposureBias,
-  5 DynamicRange, 6 WideDRange, 7 FilmSimulation, 8 GrainEffect,
-  9 GrainEffectSize, 10 WBShootCond, 11 WhiteBalance, 12 WBShiftR,
-  13 WBShiftB, 14 WBColorTemp, 15 HighlightTone, 16 ShadowTone, 17 Color,
-  18 Sharpness, 19 NoiseReduction, 20 Clarity, 21 ColorSpace
-(the host writes n_props IDs per its own layout; the camera may report
-a different prop count AND a different slot order, both are decoded).
+Cell table (X RAW Studio serializer, host-write form): one table of
+signed LE u32 cells at byte 0x1FD. Cell 0 is string-padding tail; named
+cells are 1..=29:
+  1 ShootingCondition, 2 FileType, 3 ImageSize, 4 ImageQuality,
+  5 ExposureBias, 6 DynamicRange, 7 DRangePriority, 8 FilmSimulation,
+  9 GrainEffect+Size, 10 ColorChrome, 11 WBSource, 12 WhiteBalance,
+  13 WBShiftR, 14 WBShiftB, 15 WBColorTemp, 16 HighlightTone,
+  17 ShadowTone, 18 Color, 19 Sharpness, 20 NoiseReduction,
+  21 LensModulationOpt, 22 ColorSpace, 23 MonoWarmCool, 24 SmoothSkin,
+  25 ColorChromeBlue, 26 MonoGreenMagenta, 27 Clarity, 28 DigitalTeleConv,
+  29 PortraitEnhancer
+The order is identical on every body; short camera reads are the same
+table truncated after the last cell the body sent, whatever the
+numParams header claims.
 """
 import json
 import struct
 import sys
 
-HOST_29 = ["ShootingCondition", "FileType", "ImageSize", "ImageQuality",
-           "ExposureBias", "DynamicRange", "WideDRange", "FilmSimulation",
-           "GrainEffectAndSize", "ChromeEffect", "WBShootCond", "WhiteBalance",
-           "WBShiftR", "WBShiftB", "WBColorTemp", "HighlightTone", "ShadowTone",
-           "Color", "Sharpness", "NoiseReduction", "LensModulationOpt",
-           "ColorSpace", "BlackImageTone", "Unknown24", "ColorChromeBlue",
-           "MonochromaticColorRG", "Clarity", "DigitalTeleConv", "Reserved28"]
+CELL_BASE = 0x1FD
 
-CAM_23 = ["prop0", "prop1", "ImageSize", "ImageQuality", "ExposureBias",
-          "DynamicRange", "WideDRange", "FilmSimulation", "GrainEffect",
-          "GrainEffectSize", "WBShootCond", "WhiteBalance", "WBShiftR",
-          "WBShiftB", "WBColorTemp", "HighlightTone", "ShadowTone", "Color",
-          "Sharpness", "NoiseReduction", "Clarity", "ColorSpace"]
+CELLS = ["cell0", "ShootingCondition", "FileType", "ImageSize", "ImageQuality",
+         "ExposureBias", "DynamicRange", "DRangePriority", "FilmSimulation",
+         "GrainEffectAndSize", "ColorChrome", "WBSource", "WhiteBalance",
+         "WBShiftR", "WBShiftB", "WBColorTemp", "HighlightTone", "ShadowTone",
+         "Color", "Sharpness", "NoiseReduction", "LensModulationOpt",
+         "ColorSpace", "MonoWarmCool", "SmoothSkin", "ColorChromeBlue",
+         "MonoGreenMagenta", "Clarity", "DigitalTeleConv", "PortraitEnhancer"]
 
 
 def read_iop(data: bytes):
@@ -52,19 +46,16 @@ def read_iop(data: bytes):
 
 def decode(path: str):
     data = open(path, 'rb').read()
-    n_props = struct.unpack_from('<H', data, 0)[0]
+    n_params = struct.unpack_from('<H', data, 0)[0]
     iop = read_iop(data)
-    layout = CAM_23 if len(data) <= 601 else HOST_29
-    slots = {}
-    for i in range(n_props):
-        off = 0x201 + 4 * i
-        if off + 4 > len(data):
-            break
+    cells = {}
+    for i in range(len(data) // 4 - CELL_BASE // 4):
+        off = CELL_BASE + 4 * i
         v = struct.unpack_from('<i', data, off)[0]
-        name = layout[i] if i < len(layout) else f"slot{i}"
-        slots[name] = v
-    return {"file": path.split('/')[-1], "size": len(data), "n_props": n_props,
-            "iop": iop, "slots": slots}
+        name = CELLS[i] if i < len(CELLS) else f"cell{i}"
+        cells[name] = v
+    return {"file": path.split('/')[-1], "size": len(data),
+            "n_params": n_params, "iop": iop, "cells": cells}
 
 
 if __name__ == '__main__':
