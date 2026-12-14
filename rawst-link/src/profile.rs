@@ -43,8 +43,8 @@
 //! counting the NUL, and 30 cells.
 
 use crate::settings::{
-    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, OutputFormat,
-    PortraitEnhancer, WhiteBalance,
+    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer,
+    WhiteBalance,
 };
 use crate::{Error, Result};
 
@@ -114,7 +114,10 @@ pub fn noise_reduction_to_wire(level: i32) -> Result<i32> {
         .iter()
         .find(|(l, _)| *l == level)
         .map(|(_, code)| *code)
-        .ok_or(Error::UnsupportedValue { field: "noise_reduction", value: level as i64 })
+        .ok_or(Error::UnsupportedValue {
+            field: "noise_reduction",
+            value: level as i64,
+        })
 }
 
 pub fn noise_reduction_from_wire(code: i32) -> i32 {
@@ -144,22 +147,40 @@ impl Profile {
     /// Anything else is rejected rather than written to.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < CELL_BASE + 4 {
-            return Err(Error::SettingsTooShort { got: bytes.len(), need: CELL_BASE + 4 });
+            return Err(Error::SettingsTooShort {
+                got: bytes.len(),
+                need: CELL_BASE + 4,
+            });
         }
         let num_params = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
         if num_params == 0 || num_params > CELL_COUNT + 1 {
-            return Err(Error::BadSettingsHeader { size: bytes.len() as u16, marker: num_params as u16 });
+            return Err(Error::BadSettingsHeader {
+                size: bytes.len() as u16,
+                marker: num_params as u16,
+            });
         }
         let iop_code = read_iop_code(bytes)?;
         let cells = (bytes.len() - CELL_BASE) / 4;
         if cells >= 2 {
             let dr = cell_at(bytes, CELL_BASE, CELL_DYNAMIC_RANGE);
             let film = cell_at(bytes, CELL_BASE, CELL_FILM_SIMULATION);
-            if matches!(dr, 100 | 200 | 400 | -1 | 800) && (1..=0x14).contains(&film) {
-                return Ok(Self { bytes: bytes.to_vec(), cells, iop_code });
+            // The cell holds either a rawst-writable value or one of
+            // the camera-shot states; anything else means the base
+            // guess is wrong or the blob is not a profile.
+            if (DYNAMIC_RANGE_STEPS.contains(&dr) || DYNAMIC_RANGE_SHOT_STATES.contains(&dr))
+                && (1..=0x14).contains(&film)
+            {
+                return Ok(Self {
+                    bytes: bytes.to_vec(),
+                    cells,
+                    iop_code,
+                });
             }
         }
-        Err(Error::BadSettingsHeader { size: bytes.len() as u16, marker: num_params as u16 })
+        Err(Error::BadSettingsHeader {
+            size: bytes.len() as u16,
+            marker: num_params as u16,
+        })
     }
 
     /// Number of cells physically present.
@@ -186,7 +207,10 @@ impl Profile {
 
     pub fn set_cell(&mut self, index: usize, value: i32) -> Result<()> {
         if index >= self.cells {
-            return Err(Error::BadCellIndex { index, count: self.cells });
+            return Err(Error::BadCellIndex {
+                index,
+                count: self.cells,
+            });
         }
         let off = CELL_BASE + 4 * index;
         self.bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -199,7 +223,7 @@ impl Profile {
     /// heavy green cast.
     pub fn as_shot_dynamic_range(&self) -> Option<i32> {
         match self.cell(CELL_DYNAMIC_RANGE) {
-            Some(v @ (100 | 200 | 400)) => Some(v),
+            Some(v) if DYNAMIC_RANGE_STEPS.contains(&v) => Some(v),
             _ => None,
         }
     }
@@ -316,7 +340,11 @@ pub fn read_settings(profile: &Profile) -> RawSettingsView {
         sharpness: cell(CELL_SHARPNESS) / 10,
         noise_reduction: noise_reduction_from_wire(cell(CELL_NOISE_REDUCTION)),
         lens_modulation_on: cell(CELL_LENS_MODULATION) == 1,
-        color_space: if cell(CELL_COLOR_SPACE) == 2 { ColorSpace::AdobeRgb } else { ColorSpace::Srgb },
+        color_space: if cell(CELL_COLOR_SPACE) == 2 {
+            ColorSpace::AdobeRgb
+        } else {
+            ColorSpace::Srgb
+        },
         smooth_skin: Effect::from_wire_or_default_1based(cell(CELL_SMOOTH_SKIN)),
         color_chrome: Effect::from_wire_or_default_1based(cell(CELL_COLOR_CHROME)),
         color_chrome_blue: Effect::from_wire_or_default_1based(cell(CELL_COLOR_CHROME_BLUE)),
@@ -382,9 +410,22 @@ pub enum WhiteBalanceSource {
 /// 2025): on-grid values render at their face value, off-grid values
 /// are accepted on the wire but silently ignored at render time.
 pub const EXPOSURE_BIAS_STEPS_MILLI_EV: [i32; 16] = [
-    -2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000, 2333, 2667,
-    3000,
+    -2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000, 2333, 2667, 3000,
 ];
+
+/// The dynamic-range cell's values rawst may write, in wire units:
+/// 100, 200, and 400 (%). `Profile::parse` additionally accepts two
+/// camera-shot states rawst never writes, see `DYNAMIC_RANGE_SHOT_STATES`.
+pub const DYNAMIC_RANGE_STEPS: [i32; 3] = [100, 200, 400];
+
+/// Extra dynamic-range values an as-shot profile can carry, from
+/// measured d185 evidence (fujifilm-ptp-reference docs/06, built on
+/// libfuji/FilmKit/fujicli captures): -1 is the DR-Auto state (no
+/// proven Auto encoding exists; renders like DR100), 800 is HDR
+/// capture (HDR800+ pairs it with cell 7 = 3). Capture-time camera
+/// states: the DR row is read-only on the camera path and the write
+/// path accepts only `DYNAMIC_RANGE_STEPS`.
+pub const DYNAMIC_RANGE_SHOT_STATES: [i32; 2] = [-1, 800];
 
 /// Validate an exposure-bias request against the render grid: the
 /// value is either written as-is or rejected, never silently ignored
@@ -393,7 +434,10 @@ pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32> {
     if EXPOSURE_BIAS_STEPS_MILLI_EV.contains(&milli_ev) {
         Ok(milli_ev)
     } else {
-        Err(Error::UnsupportedValue { field: "exposure_bias_milli_ev", value: milli_ev as i64 })
+        Err(Error::UnsupportedValue {
+            field: "exposure_bias_milli_ev",
+            value: milli_ev as i64,
+        })
     }
 }
 
@@ -418,11 +462,13 @@ pub fn apply_settings(
         set(profile, CELL_FILE_TYPE, new.file_type.wire())?;
     }
     if new.exposure_bias_milli_ev != base.exposure_bias_milli_ev {
-        set(profile, CELL_EXPOSURE_BIAS, exposure_bias_for_wire(new.exposure_bias_milli_ev)?)?;
+        set(
+            profile,
+            CELL_EXPOSURE_BIAS,
+            exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
+        )?;
     }
-    if new.dynamic_range != base.dynamic_range
-        && matches!(new.dynamic_range, 100 | 200 | 400)
-    {
+    if new.dynamic_range != base.dynamic_range && DYNAMIC_RANGE_STEPS.contains(&new.dynamic_range) {
         let capped = match profile.as_shot_dynamic_range() {
             Some(shot) if new.dynamic_range > shot => shot,
             _ => new.dynamic_range,
@@ -478,10 +524,18 @@ pub fn apply_settings(
         set(profile, CELL_SHARPNESS, new.sharpness * 10)?;
     }
     if new.noise_reduction != base.noise_reduction {
-        set(profile, CELL_NOISE_REDUCTION, noise_reduction_to_wire(new.noise_reduction)?)?;
+        set(
+            profile,
+            CELL_NOISE_REDUCTION,
+            noise_reduction_to_wire(new.noise_reduction)?,
+        )?;
     }
     if new.lens_modulation_on != base.lens_modulation_on {
-        set(profile, CELL_LENS_MODULATION, if new.lens_modulation_on { 1 } else { 2 })?;
+        set(
+            profile,
+            CELL_LENS_MODULATION,
+            if new.lens_modulation_on { 1 } else { 2 },
+        )?;
     }
     if new.color_space != base.color_space {
         set(profile, CELL_COLOR_SPACE, new.color_space.wire())?;
@@ -493,22 +547,38 @@ pub fn apply_settings(
         set(profile, CELL_COLOR_CHROME, new.color_chrome.wire_1based())?;
     }
     if new.color_chrome_blue != base.color_chrome_blue {
-        set(profile, CELL_COLOR_CHROME_BLUE, new.color_chrome_blue.wire_1based())?;
+        set(
+            profile,
+            CELL_COLOR_CHROME_BLUE,
+            new.color_chrome_blue.wire_1based(),
+        )?;
     }
     if new.mono_warm_cool != base.mono_warm_cool {
         set(profile, CELL_MONO_WARM_COOL, new.mono_warm_cool * 10)?;
     }
     if new.mono_green_magenta != base.mono_green_magenta {
-        set(profile, CELL_MONO_GREEN_MAGENTA, new.mono_green_magenta * 10)?;
+        set(
+            profile,
+            CELL_MONO_GREEN_MAGENTA,
+            new.mono_green_magenta * 10,
+        )?;
     }
     if new.clarity != base.clarity {
         set(profile, CELL_CLARITY, new.clarity * 10)?;
     }
     if new.digital_teleconv_on != base.digital_teleconv_on {
-        set(profile, CELL_DIGITAL_TELECONV, if new.digital_teleconv_on { 1 } else { 2 })?;
+        set(
+            profile,
+            CELL_DIGITAL_TELECONV,
+            if new.digital_teleconv_on { 1 } else { 2 },
+        )?;
     }
     if new.portrait_enhancer != base.portrait_enhancer {
-        set(profile, CELL_PORTRAIT_ENHANCER, new.portrait_enhancer.wire())?;
+        set(
+            profile,
+            CELL_PORTRAIT_ENHANCER,
+            new.portrait_enhancer.wire(),
+        )?;
     }
     Ok(())
 }
@@ -529,13 +599,21 @@ mod tests {
         // xt5_d185_2.bin is a host-write capture with ImageQuality 3
         // (Normal); the two camera-read captures use 2 (Fine).
         let expect_quality = |name: &str| if name == "xt5_d185_2.bin" { 3 } else { 2 };
-        for name in ["xt5_d185_initial.bin", "xt5_d185_3_to_host.bin", "xt5_d185_2.bin"] {
+        for name in [
+            "xt5_d185_initial.bin",
+            "xt5_d185_3_to_host.bin",
+            "xt5_d185_2.bin",
+        ] {
             let raw = fixture(name);
             let p = Profile::parse(&raw).expect(name);
             assert_eq!(p.cell(CELL_SHOOTING_CONDITION), Some(2), "{name}");
             assert_eq!(p.cell(CELL_FILE_TYPE), Some(7), "{name}");
             assert_eq!(p.cell(CELL_IMAGE_SIZE), Some(7), "{name}");
-            assert_eq!(p.cell(CELL_IMAGE_QUALITY), Some(expect_quality(name)), "{name}");
+            assert_eq!(
+                p.cell(CELL_IMAGE_QUALITY),
+                Some(expect_quality(name)),
+                "{name}"
+            );
             assert_eq!(p.cell(CELL_DYNAMIC_RANGE), Some(100), "{name}");
             assert_eq!(p.cell(CELL_FILM_SIMULATION), Some(1), "{name}");
             // 0x7000 is high-ISO NR -3 in the code table.
@@ -766,7 +844,7 @@ mod tests {
         let mut b = vec![0u8; HOST_WRITE_LEN];
         b[0..2].copy_from_slice(&((CELL_COUNT - 1) as u16).to_le_bytes());
         b[2] = 0; // empty IOPCode
-        // A table that would validate if the base were 0x201.
+                  // A table that would validate if the base were 0x201.
         let shifted = CELL_BASE + 4;
         let set = |b: &mut [u8], cell: usize, v: i32| {
             let off = shifted + 4 * cell;
@@ -782,9 +860,15 @@ mod tests {
     #[test]
     fn noise_reduction_codes_round_trip() {
         for level in -4..=4 {
-            assert_eq!(noise_reduction_from_wire(noise_reduction_to_wire(level).unwrap()), level);
+            assert_eq!(
+                noise_reduction_from_wire(noise_reduction_to_wire(level).unwrap()),
+                level
+            );
         }
-        assert!(noise_reduction_to_wire(5).unwrap_err().to_string().contains("noise_reduction"));
+        assert!(noise_reduction_to_wire(5)
+            .unwrap_err()
+            .to_string()
+            .contains("noise_reduction"));
     }
 
     #[test]

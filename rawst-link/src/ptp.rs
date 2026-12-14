@@ -95,7 +95,14 @@ impl PtpPacket {
             Container::DATA => (Vec::new(), body.to_vec()),
             _ => return Err(Error::UnknownContainer(typ)),
         };
-        Ok(Self { length, typ, code, transaction, payload, data })
+        Ok(Self {
+            length,
+            typ,
+            code,
+            transaction,
+            payload,
+            data,
+        })
     }
 }
 
@@ -180,7 +187,9 @@ impl DeviceInfo {
         // OperationsSupported: u16 count + entries.
         let (ops, rest) = parse_u16_array(cur)?;
         let _ = rest;
-        Ok(Self { operations_supported: ops })
+        Ok(Self {
+            operations_supported: ops,
+        })
     }
 }
 
@@ -262,19 +271,28 @@ mod tests {
     #[test]
     fn more_than_five_params_is_rejected() {
         let six: Vec<u32> = (0..6).collect();
-        assert!(matches!(PtpPacket::command(1, 1, &six), Err(Error::TooManyParams { got: 6 })));
+        assert!(matches!(
+            PtpPacket::command(1, 1, &six),
+            Err(Error::TooManyParams { got: 6 })
+        ));
     }
 
     #[test]
     fn truncated_header_rejected() {
-        assert!(matches!(PtpPacket::parse(&[0u8; 8]), Err(Error::TruncatedPacket)));
+        assert!(matches!(
+            PtpPacket::parse(&[0u8; 8]),
+            Err(Error::TruncatedPacket)
+        ));
     }
 
     #[test]
     fn unknown_container_rejected() {
         let mut bytes = PtpPacket::data(0x1016, 1, b"x").to_bytes();
         bytes[4..6].copy_from_slice(&99u16.to_le_bytes());
-        assert!(matches!(PtpPacket::parse(&bytes), Err(Error::UnknownContainer(99))));
+        assert!(matches!(
+            PtpPacket::parse(&bytes),
+            Err(Error::UnknownContainer(99))
+        ));
     }
 
     #[test]

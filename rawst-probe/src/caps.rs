@@ -10,8 +10,8 @@ use std::path::Path;
 /// condition code, then return the `<PropertyGroup Config="Config">`
 /// block's inner lines joined into one string.
 pub fn lookup(path: &Path, condition_code: &str) -> Result<String> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let compat = format!("Device=\"{condition_code}\"");
     let Some(cfg) = text
         .lines()
@@ -71,7 +71,10 @@ mod tests {
         std::fs::write(&path, SAMPLE).unwrap();
         let row = lookup(&path, "X-T5_0100").unwrap();
         assert!(row.contains("config=X-T5Config1"), "{row}");
-        assert!(row.contains("<FileType type=\"Ext1\">true</FileType>"), "{row}");
+        assert!(
+            row.contains("<FileType type=\"Ext1\">true</FileType>"),
+            "{row}"
+        );
     }
 
     #[test]

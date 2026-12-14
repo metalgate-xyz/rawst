@@ -29,7 +29,11 @@ pub fn init() {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = OpenOptions::new().create(true).write(true).truncate(true).open(path);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path);
     if let Ok(file) = file {
         *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
     }
@@ -47,11 +51,19 @@ pub fn line(tag: &str, detail: &str) {
 /// the date is computed from days since the epoch with the standard
 /// civil-from-days algorithm (Howard Hinnant, public domain).
 fn iso_timestamp(now: SystemTime) -> String {
-    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let days = (secs / 86_400) as i64;
     let (y, m, d) = civil_from_days(days);
     let rem = secs % 86_400;
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
 }
 
 fn civil_from_days(z: i64) -> (i64, u64, u64) {

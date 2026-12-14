@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use ratatui::{
-    Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    Frame,
 };
 
 use crate::app::{self, App, Focus, JobState, PreviewState, SettingsUi, WorkerCommand};
@@ -32,11 +32,198 @@ pub fn draw(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame) {
     draw_settings(app, settings_ui, f, cols[2]);
     draw_status(app, settings_ui, f, chunks[1]);
     draw_help(f, chunks[2]);
+    // The floating overlays: the recipe search and the save flow,
+    // each over the center of the screen while it is the open
+    // interaction.
+    if app.recipe_search().is_some() {
+        draw_recipe_search(app, f, f.area());
+    }
+    if settings_ui.row_filter.is_some() {
+        draw_row_filter(settings_ui, f, f.area());
+    }
+    if let Some(flow) = app.save_flow() {
+        draw_save_flow(flow, f, f.area());
+    }
+}
+
+/// A centered floating area covering at most the given fraction of
+/// the screen, the pattern the search and save overlays use.
+fn floating_area(screen: Rect, width_pct: u16, height_items: u16) -> Rect {
+    let w = (screen.width * width_pct / 100).max(20);
+    let h = height_items.min(screen.height.saturating_sub(2));
+    Rect {
+        x: screen.x + (screen.width.saturating_sub(w)) / 2,
+        y: screen.y + (screen.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// The recipe search overlay: the query line on top, the ranked
+/// matches below (title, camera, film sim — the columns FTS ran
+/// over), the highlighted one under the cursor. Enter loads, Esc
+/// leaves nothing loaded.
+fn draw_recipe_search(app: &mut App, f: &mut Frame, screen: Rect) {
+    let Some(search) = app.recipe_search() else {
+        return;
+    };
+    let area = floating_area(screen, 70, 16);
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Find a recipe (Enter: load, Esc: cancel) ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // query line
+        Constraint::Length(1), // match counter
+        Constraint::Min(3),    // the hit list
+    ])
+    .split(inner);
+
+    let query = format!("/{}▏", search.text);
+    let query_para = Paragraph::new(query).style(Style::default().fg(Color::Cyan));
+    f.render_widget(query_para, rows[0]);
+
+    let counter = format!("{} matches", search.hits.len());
+    let counter_style = if search.hits.is_empty() {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::reset()
+    };
+    let counter_para = Paragraph::new(counter)
+        .style(counter_style)
+        .alignment(Alignment::Right);
+    f.render_widget(counter_para, rows[1]);
+
+    let items: Vec<ListItem> = search
+        .hits
+        .iter()
+        .map(|h| {
+            // One line per hit: the title, then the identifying
+            // columns so a title-only query still previews what each
+            // match is.
+            let cols = format!("{} · {} · {}", h.camera, h.sensor, h.film_simulation);
+            let line = Line::from(vec![
+                Span::styled(h.title.clone(), Style::default()),
+                Span::styled(format!("  {cols}"), Style::default().fg(Color::DarkGray)),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+    let mut state = ListState::default();
+    state.select(if search.cursor < 0 {
+        None
+    } else {
+        Some(search.cursor as usize)
+    });
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    f.render_stateful_widget(list, rows[2], &mut state);
+}
+
+/// The row filter overlay (Storage mode, `/` on Sensor/Camera):
+/// the query line on top, the matching entries of the row's DB
+/// list below, the highlighted one under the cursor. Enter applies,
+/// Esc leaves the value untouched.
+fn draw_row_filter(settings_ui: &mut SettingsUi, f: &mut Frame, screen: Rect) {
+    let Some(filter) = settings_ui.row_filter.as_ref() else {
+        return;
+    };
+    let area = floating_area(screen, 50, 14);
+    f.render_widget(Clear, area);
+    let row_label = settings_ui
+        .rows
+        .get(filter.row)
+        .map(|r| r.label)
+        .unwrap_or("choices");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Filter {row_label} (Enter: apply, Esc: cancel) "))
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1), // query line
+        Constraint::Length(1), // match counter
+        Constraint::Min(3),    // the choice list
+    ])
+    .split(inner);
+
+    let query = format!("/{}▏", filter.text);
+    let query_para = Paragraph::new(query).style(Style::default().fg(Color::Cyan));
+    f.render_widget(query_para, rows[0]);
+
+    let counter = format!("{} matches", filter.matches.len());
+    let counter_style = if filter.matches.is_empty() {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::reset()
+    };
+    let counter_para = Paragraph::new(counter)
+        .style(counter_style)
+        .alignment(Alignment::Right);
+    f.render_widget(counter_para, rows[1]);
+
+    let items: Vec<ListItem> = filter
+        .matches
+        .iter()
+        .map(|&i| ListItem::new(filter.choices[i].clone()))
+        .collect();
+    let mut state = ListState::default();
+    state.select(if filter.cursor < 0 {
+        None
+    } else {
+        Some(filter.cursor as usize)
+    });
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    f.render_stateful_widget(list, rows[2], &mut state);
+}
+
+/// The save flow overlay: the title prompt with a typing cursor, or
+/// the overwrite confirmation naming the existing url.
+fn draw_save_flow(flow: &app::SaveFlow, f: &mut Frame, screen: Rect) {
+    let area = floating_area(screen, 50, 7);
+    f.render_widget(Clear, area);
+    let (title, body, style) = match flow {
+        app::SaveFlow::Title(text) => (
+            " Save recipe: type a title ",
+            format!("title: {text}▏"),
+            Style::default().fg(Color::Yellow),
+        ),
+        app::SaveFlow::Confirm { url } => (
+            " Recipe with this name exists ",
+            format!("{url}\ny: replace it, n: cancel, e: edit title"),
+            Style::default().fg(Color::Yellow),
+        ),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(style);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let para = Paragraph::new(body).style(style);
+    f.render_widget(para, inner);
 }
 
 fn pane_border(app: &App, pane: Focus) -> Style {
     if app.focus == pane {
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     }
@@ -78,21 +265,18 @@ fn draw_preview(app: &mut App, f: &mut Frame, area: Rect) {
             f.render_widget(para, inner);
         }
         (PreviewState::Failed(reason), _) => {
-            let para = Paragraph::new(reason.as_str())
-                .style(Style::default().fg(Color::Red));
+            let para = Paragraph::new(reason.as_str()).style(Style::default().fg(Color::Red));
             f.render_widget(para, inner);
         }
         (PreviewState::Pending { .. }, false) => {
-            let para = Paragraph::new("converting...")
-                .style(Style::default().fg(Color::DarkGray));
+            let para = Paragraph::new("converting...").style(Style::default().fg(Color::DarkGray));
             f.render_widget(para, inner);
         }
         (PreviewState::Ready { .. }, _)
         | (PreviewState::Pending { .. }, true)
         | (PreviewState::Idle, true) => {
             f.render_stateful_widget(
-                ratatui_image::StatefulImage::new()
-                    .resize(ratatui_image::Resize::Scale(None)),
+                ratatui_image::StatefulImage::new().resize(ratatui_image::Resize::Scale(None)),
                 inner,
                 &mut app.preview_pane.protocol,
             );
@@ -117,7 +301,11 @@ fn draw_files(app: &mut App, f: &mut Frame, area: Rect) {
             .iter()
             .filter_map(|i| app.entries.get(*i))
             .map(|(name, is_dir)| {
-                let body = if *is_dir { format!("{name}/") } else { name.clone() };
+                let body = if *is_dir {
+                    format!("{name}/")
+                } else {
+                    name.clone()
+                };
                 ListItem::new(body)
             })
             .collect(),
@@ -125,7 +313,11 @@ fn draw_files(app: &mut App, f: &mut Frame, area: Rect) {
             .entries
             .iter()
             .map(|(name, is_dir)| {
-                let body = if *is_dir { format!("{name}/") } else { name.clone() };
+                let body = if *is_dir {
+                    format!("{name}/")
+                } else {
+                    name.clone()
+                };
                 ListItem::new(body)
             })
             .collect(),
@@ -146,45 +338,64 @@ fn draw_files(app: &mut App, f: &mut Frame, area: Rect) {
 
 fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, area: Rect) {
     let connected = app.camera.is_connected();
+    let env = app.env(&settings_ui.caps);
+    let displayed = app.displayed();
+    // The metadata rows read the mode's identity: the loaded recipe's
+    // metadata in Recipe, the storage session's in Storage, empty in
+    // Camera.
+    let meta = app.meta();
     let lines: Vec<Line> = settings_ui
         .rows
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let value = (row.render)(&app.settings, &settings_ui.caps);
+            let value = match row.meta {
+                Some(field) => match field {
+                    crate::app::MetaField::Title => meta.title.clone(),
+                    crate::app::MetaField::Sensor => meta.sensor.clone(),
+                    crate::app::MetaField::Camera => meta.camera.clone(),
+                },
+                None => (row.render)(&displayed, &settings_ui.caps),
+            };
             let marker = if app.focus == Focus::Settings && i == settings_ui.selected {
                 "> "
             } else {
                 "  "
             };
             let text = format!("{marker}{:<20} {}", row.label, value);
-            // Read-only rows render darker than the rest: they show
-            // the as-shot state and refuse edits, so the dim color
-            // warns before a keypress does.
-            let style = if row.read_only {
-                Style::default().fg(Color::DarkGray)
-            } else {
+            // Dark means one thing: the one editability rule refuses
+            // the row in this mode — a Camera row without a session,
+            // a caps-refused row in every mode, a metadata row
+            // outside Storage, or Output format in Storage (never
+            // part of a recipe).
+            let style = if app::row_is_editable(&app.mode, row, &env) {
                 Style::default()
+            } else {
+                Style::default().fg(Color::DarkGray)
             };
             Line::styled(text, style)
         })
         .collect();
 
+    let mode = app.mode.title();
+    // Camera mode needs the camera (its rows are the attached body's
+    // as-shot display); Recipe and Storage work detached, so Detached
+    // only names the subset of Camera behavior that waits for attach.
     let title = if connected {
-        " Settings (Left/Right to change) "
+        format!(" Settings ({mode} mode, Left/Right to change) ")
+    } else if matches!(app.mode, app::Mode::Camera) {
+        format!(" Settings ({mode} mode, attach a camera to edit) ")
     } else {
-        " Settings (attach a camera to edit) "
+        format!(" Settings ({mode} mode) ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)
         .border_style(pane_border(app, Focus::Settings));
-    let dim = if connected {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let para = Paragraph::new(lines).style(dim).block(block);
+    // Rows that refuse edits in this mode render dark; the detached
+    // dimming no longer applies, because Recipe and Storage are
+    // camera-independent.
+    let para = Paragraph::new(lines).block(block);
     f.render_widget(para, area);
     app.settings_area = Some(area);
 }
@@ -196,10 +407,18 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
     if app.camera_busy() {
         let mut text = match (&app.job, &app.preview) {
             (JobState::Running { current, started }, _) => {
-                format!(" {} {current} ({}s)", app::spinner(*started), started.elapsed().as_secs())
+                format!(
+                    " {} {current} ({}s)",
+                    app::spinner(*started),
+                    started.elapsed().as_secs()
+                )
             }
             (_, PreviewState::Pending { name, started }) => {
-                format!(" {} preview {name} ({}s)", app::spinner(*started), started.elapsed().as_secs())
+                format!(
+                    " {} preview {name} ({}s)",
+                    app::spinner(*started),
+                    started.elapsed().as_secs()
+                )
             }
             _ => " busy".to_string(),
         };
@@ -213,12 +432,10 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
     }
     // An open file filter takes the line, same as the settings prompt:
     // the typed query with a block cursor so the search state is
-    // unmistakable.
+    // unmistakable. The recipe search and the save flow are floating
+    // panes instead and never take the line.
     if let Some(filter) = &app.file_filter {
-        let span = format!(
-            " find: {}▏(Enter: open, Esc: cancel)",
-            filter.text,
-        );
+        let span = format!(" find: {}▏(Enter: open, Esc: cancel)", filter.text,);
         let para = Paragraph::new(span).style(Style::default().fg(Color::Cyan));
         f.render_widget(para, area);
         return;
@@ -255,11 +472,11 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let text = if area.width >= 140 {
-        " a: attach | d: detach | Tab: pane | Up/Down: move | Enter: open | Left/Right: edit | /: type value | p: preview | c: convert | r: field | R: all | q: quit"
+        " a: attach | d: detach | m: mode | Tab: pane | Up/Down: move | Enter: open | Left/Right: edit | /: type value | p: preview | c: convert | r: field | R: all | s: save | q: quit"
     } else if area.width >= 100 {
-        " a: attach | d: detach | Tab | Up/Down | Enter | Left/Right | / type | p | c | r | R | q"
+        " a attach | d detach | m mode | Tab | Up/Down | Enter | Left/Right | / type | p prev | c conv | r/R reset | s save | q"
     } else {
-        " a attach | d detach | Tab | / type | p prev | c conv | r/R reset | q quit"
+        " a attach | d detach | m mode | Tab | / type | p prev | c conv | r/R reset | q"
     };
     let para = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
     f.render_widget(para, area);
@@ -291,8 +508,9 @@ pub fn handle_mouse(
                         app.selected = i;
                         app.activate_file();
                         // Selecting with the mouse previews like the keyboard.
-                        if let Some((path, settings)) = app.request_preview() {
-                            let _ = cmd_tx.send(WorkerCommand::Preview(path, settings));
+                        let values = app.send_values(settings_ui);
+                        if let Some(path) = app.request_preview() {
+                            let _ = cmd_tx.send(WorkerCommand::Preview(path, values));
                         }
                     }
                 }
@@ -310,8 +528,9 @@ pub fn handle_mouse(
             match app.focus {
                 Focus::Files => {
                     app.move_selection(-1);
-                    if let Some((path, settings)) = app.request_preview() {
-                        let _ = cmd_tx.send(WorkerCommand::Preview(path, settings));
+                    let values = app.send_values(settings_ui);
+                    if let Some(path) = app.request_preview() {
+                        let _ = cmd_tx.send(WorkerCommand::Preview(path, values));
                     }
                 }
                 Focus::Settings => settings_ui.move_selection(-1),
@@ -321,8 +540,9 @@ pub fn handle_mouse(
             match app.focus {
                 Focus::Files => {
                     app.move_selection(1);
-                    if let Some((path, settings)) = app.request_preview() {
-                        let _ = cmd_tx.send(WorkerCommand::Preview(path, settings));
+                    let values = app.send_values(settings_ui);
+                    if let Some(path) = app.request_preview() {
+                        let _ = cmd_tx.send(WorkerCommand::Preview(path, values));
                     }
                 }
                 Focus::Settings => settings_ui.move_selection(1),

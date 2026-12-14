@@ -17,7 +17,12 @@ pub fn raw_exchange(
     params: &[u32],
     data: VendorData<'_>,
 ) -> Result<(u16, Vec<u32>, Vec<u8>), Error> {
-    cam.vendor_raw(code, params, data, Duration::from_millis(usb::USB_TIMEOUT_MS))
+    cam.vendor_raw(
+        code,
+        params,
+        data,
+        Duration::from_millis(usb::USB_TIMEOUT_MS),
+    )
 }
 
 /// GetDevicePropValue as a data-in exchange, keeping the response code.
@@ -59,7 +64,6 @@ pub fn prop_str(cam: &mut Camera, prop: u16) -> Result<(u16, String), Error> {
 
 /// DeleteObject (standard 0x100B) keeping the response code.
 pub fn delete_object_raw(cam: &mut Camera, handle: u32) -> Result<u16, Error> {
-    let (code, _, _) =
-        raw_exchange(cam, ops::DELETE_OBJECT, &[handle, 0], VendorData::None)?;
+    let (code, _, _) = raw_exchange(cam, ops::DELETE_OBJECT, &[handle, 0], VendorData::None)?;
     Ok(code)
 }

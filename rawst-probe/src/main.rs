@@ -76,7 +76,9 @@ impl PhaseId {
 }
 
 #[derive(Parser, Debug)]
-#[command(about = "Probe the Fujifilm tether-RAW protocol; requires a switched-on connected camera")]
+#[command(
+    about = "Probe the Fujifilm tether-RAW protocol; requires a switched-on connected camera"
+)]
 struct Args {
     /// Path to the RAF file to upload and convert.
     #[arg(short, long)]
@@ -124,10 +126,13 @@ fn parse_selection(args: &Args) -> Result<Vec<PhaseId>> {
 fn main() -> Result<()> {
     let args = Args::parse();
     let selection = parse_selection(&args)?;
-    let raf = std::fs::read(&args.raf)
-        .with_context(|| format!("reading {}", args.raf.display()))?;
+    let raf =
+        std::fs::read(&args.raf).with_context(|| format!("reading {}", args.raf.display()))?;
     println!("RAF: {} ({} bytes)", args.raf.display(), raf.len());
-    println!("Phases: {:?}", selection.iter().map(|p| p.name()).collect::<Vec<_>>());
+    println!(
+        "Phases: {:?}",
+        selection.iter().map(|p| p.name()).collect::<Vec<_>>()
+    );
     println!("NOTE: hardware run; connect the camera switched on.");
 
     let logger = log::ProbeLog::new(&args.out, Some(&args.raf))?;
@@ -146,7 +151,9 @@ fn main() -> Result<()> {
         probe.log.line("run", "phase_begin", name);
         let started = Instant::now();
         let outcome = run_phase(&mut probe, phase, &mut camera);
-        probe.log.timed("run", "phase_done", started.elapsed().as_millis());
+        probe
+            .log
+            .timed("run", "phase_done", started.elapsed().as_millis());
         match outcome {
             Ok(()) => {
                 probe.log.line("run", "phase_result", "ok");
@@ -162,10 +169,12 @@ fn main() -> Result<()> {
                 // against a dead device, and a camera in that state
                 // does not recover on retry, so stop the run instead.
                 if transport {
-                    probe.log.line("run", "phase_abort", "camera_stopped_answering");
+                    probe
+                        .log
+                        .line("run", "phase_abort", "camera_stopped_answering");
                     break;
                 }
-            },
+            }
         }
         // Later phases all operate the camera; without one there is
         // nothing more to observe.
@@ -178,7 +187,9 @@ fn main() -> Result<()> {
         }
     }
 
-    probe.log.timed("run", "total", overall.elapsed().as_millis());
+    probe
+        .log
+        .timed("run", "total", overall.elapsed().as_millis());
     if failed.is_empty() {
         println!("All phases completed. Artifacts in {}", args.out.display());
         Ok(())

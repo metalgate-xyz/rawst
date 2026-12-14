@@ -31,13 +31,15 @@ impl ProbeLog {
     }
 
     fn stamp(&self) -> String {
-        let ms = self
-            .start
-            .elapsed()
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
+        let ms = self.start.elapsed().map(|d| d.as_millis()).unwrap_or(0);
         let (s, ms) = (ms / 1000, ms % 1000);
-        format!("{:02}:{:02}:{:02}.{:03}", s / 3600, (s / 60) % 60, s % 60, ms)
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            s / 3600,
+            (s / 60) % 60,
+            s % 60,
+            ms
+        )
     }
 
     /// Emit one `key=value` observation.
@@ -65,11 +67,7 @@ impl ProbeLog {
     /// Hexdump a byte slice under the current event, `len` bytes at most.
     pub fn dump(&mut self, phase: &str, key: &str, bytes: &[u8], len: usize) {
         let shown = &bytes[..bytes.len().min(len)];
-        self.line(
-            phase,
-            key,
-            &format!("len={} showing={len}", bytes.len()),
-        );
+        self.line(phase, key, &format!("len={} showing={len}", bytes.len()));
         for (n, chunk) in shown.chunks(16).enumerate() {
             let mut row = String::new();
             let _ = write!(row, "  {} [{}] {:04x}  ", self.stamp(), phase, n * 16);
@@ -82,7 +80,11 @@ impl ProbeLog {
                 let _ = write!(
                     row,
                     "{}",
-                    if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' }
+                    if b.is_ascii_graphic() || *b == b' ' {
+                        *b as char
+                    } else {
+                        '.'
+                    }
                 );
             }
             row.push('\n');
@@ -97,7 +99,11 @@ impl ProbeLog {
         self.next_artifact += 1;
         let path = self.out_dir.join(&name);
         let _ = fs::write(&path, bytes);
-        self.line(phase, key, &format!("artifact={} bytes={}", name, bytes.len()));
+        self.line(
+            phase,
+            key,
+            &format!("artifact={} bytes={}", name, bytes.len()),
+        );
         path
     }
 }

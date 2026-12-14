@@ -31,6 +31,16 @@ impl OutputFormat {
         }
     }
 
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputFormat::Jpeg => "JPEG",
+            OutputFormat::Tiff8Bit => "TIFF 8-bit",
+            OutputFormat::Tiff16Bit => "TIFF 16-bit",
+            OutputFormat::Heif => "HEIF",
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             OutputFormat::Jpeg => "jpg",
@@ -104,15 +114,35 @@ impl WhiteBalance {
             _ => WhiteBalance::AsShot,
         }
     }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            WhiteBalance::Auto => "Auto",
+            WhiteBalance::Daylight => "Daylight",
+            WhiteBalance::Incandescent => "Incandescent",
+            WhiteBalance::Underwater => "Underwater",
+            WhiteBalance::FluorescentLight1 => "Fluor. 1",
+            WhiteBalance::FluorescentLight2 => "Fluor. 2",
+            WhiteBalance::FluorescentLight3 => "Fluor. 3",
+            WhiteBalance::Shade => "Shade",
+            WhiteBalance::ColorTemperature => "Color Temp",
+            WhiteBalance::Custom1 => "Custom 1",
+            WhiteBalance::Custom2 => "Custom 2",
+            WhiteBalance::Custom3 => "Custom 3",
+            WhiteBalance::AutoWhite => "Auto White",
+            WhiteBalance::AutoAmbience => "Auto Ambience",
+            WhiteBalance::AsShot => "As Shot",
+        }
+    }
 }
 
 /// Kelvin values the Temperature white-balance mode accepts, measured on
 /// hardware: bodies without fine Kelvin control honor only these exact
 /// presets, and any other requested value falls back to the coolest.
 pub const WB_KELVIN_PRESETS: [i32; 31] = [
-    2500, 2550, 2650, 2700, 2800, 2850, 2950, 3000, 3100, 3200, 3300,
-    3400, 3600, 3700, 3800, 4000, 4200, 4300, 4500, 4800, 5000, 5300,
-    5600, 5900, 6300, 6700, 7100, 7700, 8300, 9100, 10000,
+    2500, 2550, 2650, 2700, 2800, 2850, 2950, 3000, 3100, 3200, 3300, 3400, 3600, 3700, 3800, 4000,
+    4200, 4300, 4500, 4800, 5000, 5300, 5600, 5900, 6300, 6700, 7100, 7700, 8300, 9100, 10000,
 ];
 
 /// Camera models whose Temperature white balance accepts any value in
@@ -253,6 +283,32 @@ impl FilmSimulation {
             _ => FilmSimulation::Provia,
         }
     }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            FilmSimulation::Provia => "Provia",
+            FilmSimulation::Velvia => "Velvia",
+            FilmSimulation::Astia => "Astia",
+            FilmSimulation::ProNegHi => "Neg. Hi",
+            FilmSimulation::ProNegStd => "Neg. Std",
+            FilmSimulation::Monochrome => "Monochrome",
+            FilmSimulation::MonochromeYe => "Mono Ye",
+            FilmSimulation::MonochromeR => "Mono R",
+            FilmSimulation::MonochromeG => "Mono G",
+            FilmSimulation::Sepia => "Sepia",
+            FilmSimulation::ClassicChrome => "Classic Chrome",
+            FilmSimulation::Acros => "Acros",
+            FilmSimulation::AcrosYe => "Acros Ye",
+            FilmSimulation::AcrosR => "Acros R",
+            FilmSimulation::AcrosG => "Acros G",
+            FilmSimulation::Eterna => "Eterna",
+            FilmSimulation::ClassicNegative => "Classic Neg",
+            FilmSimulation::EternaBleachBypass => "Bleach Bypass",
+            FilmSimulation::NostalgicNegative => "Nostalgic Neg",
+            FilmSimulation::RealaAce => "Reala",
+        }
+    }
 }
 
 /// Three-step effect strength.
@@ -280,6 +336,15 @@ impl Effect {
             2 => Effect::Weak,
             3 => Effect::Strong,
             _ => Effect::Off,
+        }
+    }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Effect::Off => "Off",
+            Effect::Weak => "Weak",
+            Effect::Strong => "Strong",
         }
     }
 }
@@ -317,6 +382,16 @@ impl DRangePriority {
             _ => DRangePriority::Off,
         }
     }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            DRangePriority::Off => "Off",
+            DRangePriority::Weak => "Weak",
+            DRangePriority::Strong => "Strong",
+            DRangePriority::Auto => "Auto",
+        }
+    }
 }
 
 /// Portrait enhancer (profile cell 29). Wire 1 Off, 2 Soft, 3 Medium,
@@ -348,6 +423,16 @@ impl PortraitEnhancer {
             3 => PortraitEnhancer::Medium,
             4 => PortraitEnhancer::Hard,
             _ => PortraitEnhancer::Off,
+        }
+    }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            PortraitEnhancer::Off => "Off",
+            PortraitEnhancer::Soft => "Soft",
+            PortraitEnhancer::Medium => "Medium",
+            PortraitEnhancer::Hard => "Hard",
         }
     }
 }
@@ -384,6 +469,18 @@ impl Grain {
             _ => Grain::Off,
         }
     }
+
+    /// Menu label, shown by any UI offering the choice. Size and
+    /// strength ride one cell, so the label names both.
+    pub fn label(self) -> &'static str {
+        match self {
+            Grain::Off => "Off",
+            Grain::WeakSmall => "Weak",
+            Grain::StrongSmall => "Strong",
+            Grain::WeakLarge => "Weak L",
+            Grain::StrongLarge => "Strong L",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -401,7 +498,99 @@ impl ColorSpace {
             ColorSpace::AdobeRgb => 2,
         }
     }
+
+    /// Menu label, shown by any UI offering the choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorSpace::Srgb => "sRGB",
+            ColorSpace::AdobeRgb => "Adobe RGB",
+        }
+    }
 }
+
+/// Menu order for cycling picklist settings: the order any UI steps
+/// a row through, ascending wire value where the camera's own list is
+/// ordered (film sims, formats) and the rest in the order the camera
+/// menus use. The StdN-variant filtering (which entries a body offers)
+/// stays with the capability tables, not these lists.
+pub const FILM_SIMULATIONS: [FilmSimulation; 20] = [
+    FilmSimulation::Provia,
+    FilmSimulation::Velvia,
+    FilmSimulation::Astia,
+    FilmSimulation::ProNegHi,
+    FilmSimulation::ProNegStd,
+    FilmSimulation::Monochrome,
+    FilmSimulation::MonochromeYe,
+    FilmSimulation::MonochromeR,
+    FilmSimulation::MonochromeG,
+    FilmSimulation::Sepia,
+    FilmSimulation::ClassicChrome,
+    FilmSimulation::Acros,
+    FilmSimulation::AcrosYe,
+    FilmSimulation::AcrosR,
+    FilmSimulation::AcrosG,
+    FilmSimulation::Eterna,
+    FilmSimulation::ClassicNegative,
+    FilmSimulation::EternaBleachBypass,
+    FilmSimulation::NostalgicNegative,
+    FilmSimulation::RealaAce,
+];
+
+/// The Std1 white-balance mode set with the As Shot pseudo-entry last;
+/// the Std2 auto modes are inserted ahead of it by the UI when the
+/// body's variant carries them.
+pub const WHITE_BALANCES: [WhiteBalance; 13] = [
+    WhiteBalance::Auto,
+    WhiteBalance::Daylight,
+    WhiteBalance::Incandescent,
+    WhiteBalance::Underwater,
+    WhiteBalance::FluorescentLight1,
+    WhiteBalance::FluorescentLight2,
+    WhiteBalance::FluorescentLight3,
+    WhiteBalance::Shade,
+    WhiteBalance::ColorTemperature,
+    WhiteBalance::Custom1,
+    WhiteBalance::Custom2,
+    WhiteBalance::Custom3,
+    WhiteBalance::AsShot,
+];
+
+/// Off/Weak/Strong, the order the three-step effect cells cycle in.
+pub const EFFECTS: [Effect; 3] = [Effect::Off, Effect::Weak, Effect::Strong];
+
+/// Off/Weak/Strong/Auto, the D-Range priority cycle.
+pub const DRANGE_PRIORITIES: [DRangePriority; 4] = [
+    DRangePriority::Off,
+    DRangePriority::Weak,
+    DRangePriority::Strong,
+    DRangePriority::Auto,
+];
+
+/// Off/Soft/Medium/Hard, the portrait enhancer cycle.
+pub const PORTRAIT_ENHANCERS: [PortraitEnhancer; 4] = [
+    PortraitEnhancer::Off,
+    PortraitEnhancer::Soft,
+    PortraitEnhancer::Medium,
+    PortraitEnhancer::Hard,
+];
+
+/// The grain cycle, small sizes at strength order then the large
+/// sizes, matching the wire code order 1-5.
+pub const GRAIN_EFFECTS: [Grain; 5] = [
+    Grain::Off,
+    Grain::WeakSmall,
+    Grain::StrongSmall,
+    Grain::WeakLarge,
+    Grain::StrongLarge,
+];
+
+/// The output-format cycle, ascending wire code.
+pub const OUTPUT_FORMATS: [OutputFormat; 4] = [
+    OutputFormat::Jpeg,
+    OutputFormat::Tiff8Bit,
+    OutputFormat::Tiff16Bit,
+    OutputFormat::Heif,
+];
 
 /// Object information for the RAW upload: the dataset sent with vendor
 /// op 0x900C. A standard PTP ObjectInfo with only three nonzero
@@ -452,13 +641,21 @@ impl ObjectInfo {
     pub fn parse_standard(bytes: &[u8]) -> Result<Self, crate::Error> {
         const FIXED: usize = 52;
         if bytes.len() < FIXED {
-            return Err(crate::Error::BadObjectInfo { got: bytes.len(), need: FIXED });
+            return Err(crate::Error::BadObjectInfo {
+                got: bytes.len(),
+                need: FIXED,
+            });
         }
         let storage_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let object_format = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
         let object_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let filename = crate::ptp::parse_ptp_string(&bytes[FIXED..]).unwrap_or_default();
-        Ok(Self { storage_id, object_format, filename, object_size })
+        Ok(Self {
+            storage_id,
+            object_format,
+            filename,
+            object_size,
+        })
     }
 }
 
@@ -471,14 +668,20 @@ pub const CONVERTED_ENTRY_CODE: u16 = 0xD20E;
 /// handle.
 pub fn parse_converted_list(bytes: &[u8]) -> Result<Vec<u32>, crate::Error> {
     if bytes.len() < 2 {
-        return Err(crate::Error::BadConvertedList { got: bytes.len(), need: 2 });
+        return Err(crate::Error::BadConvertedList {
+            got: bytes.len(),
+            need: 2,
+        });
     }
     let count = u16::from_le_bytes(bytes[0..2].try_into().unwrap()) as usize;
     let mut handles = Vec::with_capacity(count.min(64));
     let mut off = 2;
     for _ in 0..count {
         if off + 6 > bytes.len() {
-            return Err(crate::Error::BadConvertedList { got: bytes.len(), need: off + 6 });
+            return Err(crate::Error::BadConvertedList {
+                got: bytes.len(),
+                need: off + 6,
+            });
         }
         let code = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
         let value = u32::from_le_bytes(bytes[off + 2..off + 6].try_into().unwrap());
@@ -499,8 +702,14 @@ mod tests {
         let info = ObjectInfo::for_raw(0x12345678);
         let bytes = info.to_bytes();
         assert_eq!(bytes.len(), OBJECT_INFO_LEN);
-        assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()), OBJECT_FORMAT_RAF);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0x12345678);
+        assert_eq!(
+            u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            OBJECT_FORMAT_RAF
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            0x12345678
+        );
         assert_eq!(bytes[0x34], 13);
         let back = ObjectInfo::parse_standard(&bytes).unwrap();
         assert_eq!(back.object_format, OBJECT_FORMAT_RAF);

@@ -45,6 +45,9 @@ impl Default for PreviewPane {
     /// For tests; the app itself uses [`PreviewPane::new`].
     fn default() -> Self {
         let (tx, _rx) = mpsc::channel();
-        Self { picker: Picker::halfblocks(), protocol: ThreadProtocol::new(tx, None) }
+        Self {
+            picker: Picker::halfblocks(),
+            protocol: ThreadProtocol::new(tx, None),
+        }
     }
 }

@@ -103,7 +103,10 @@ fn parse_element(line: &str) -> Option<(String, Element)> {
     let name = name.to_string();
     let element = match text {
         "false" => Element::AbsentOrFalse,
-        "true" => match attr.strip_prefix("type=\"").and_then(|t| t.strip_suffix('"')) {
+        "true" => match attr
+            .strip_prefix("type=\"")
+            .and_then(|t| t.strip_suffix('"'))
+        {
             Some(variant) if !variant.is_empty() => Element::Variant(variant.to_string()),
             _ => Element::True,
         },
@@ -130,7 +133,10 @@ mod tests {
         assert_eq!(group.get("Color"), Element::True);
         assert_eq!(group.get("ExposureBias"), Element::True);
         let range = format!("{:?}", group.get("ExposureBiasRange"));
-        assert!(range.contains("M2P3"), "range element should carry M2P3, got {range}");
+        assert!(
+            range.contains("M2P3"),
+            "range element should carry M2P3, got {range}"
+        );
         assert_eq!(group.get("Rating"), Element::AbsentOrFalse);
     }
 

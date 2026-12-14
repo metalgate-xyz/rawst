@@ -19,3 +19,6 @@ crossterm = "0.29"
 ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
 image = "0.25"
 fuzzy-matcher = "0.3.7"
+# Search/load/save of recipes in settings/settings.db. Bundled
+# SQLite so no system library is required; FTS5 ships in the bundle.
+rusqlite = { version = "0.32", features = ["bundled"] }

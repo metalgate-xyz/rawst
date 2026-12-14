@@ -110,7 +110,12 @@ impl Camera {
     }
 
     fn open_with(inner: usb::UsbCamera) -> Result<Self> {
-        let mut cam = Self { inner, session: 0, transaction: 0, handles_before_trigger: Vec::new() };
+        let mut cam = Self {
+            inner,
+            session: 0,
+            transaction: 0,
+            handles_before_trigger: Vec::new(),
+        };
         cam.start_session(1)?;
         Ok(cam)
     }
@@ -176,8 +181,12 @@ impl Camera {
     /// announced size is a u32, so a larger input is refused rather
     /// than wrapped.
     pub fn upload_raf(&mut self, raf: &[u8]) -> Result<()> {
-        let size = u32::try_from(raf.len())
-            .map_err(|_| Error::RafRejected(format!("file is {} bytes, over the u32 size limit", raf.len())))?;
+        let size = u32::try_from(raf.len()).map_err(|_| {
+            Error::RafRejected(format!(
+                "file is {} bytes, over the u32 size limit",
+                raf.len()
+            ))
+        })?;
         let info = settings::ObjectInfo::for_raw(size).to_bytes();
         self.send_data_ok(ops::FUJI_SEND_OBJECT_INFO, &[0, 0, 0], &info)?;
         self.send_data_ok(ops::FUJI_SEND_OBJECT, &[], raf)?;
@@ -201,7 +210,11 @@ impl Camera {
     pub fn write_profile(&mut self, profile: &Profile) -> Result<()> {
         let data = profile.to_host_write_form();
         for attempt in 1..=PROFILE_WRITE_ATTEMPTS {
-            match self.send_prop(ops::SET_DEVICE_PROP_VALUE, ops::PROP_CONVERSION_PROFILE, &data) {
+            match self.send_prop(
+                ops::SET_DEVICE_PROP_VALUE,
+                ops::PROP_CONVERSION_PROFILE,
+                &data,
+            ) {
                 Ok(0x2001) => return Ok(()),
                 Ok(0x1006) if attempt < PROFILE_WRITE_ATTEMPTS => {
                     std::thread::sleep(Duration::from_millis(PROFILE_WRITE_RETRY_MS));
@@ -263,7 +276,10 @@ impl Camera {
         let deadline = Instant::now() + timeout;
         loop {
             let handles = self.object_handles()?;
-            if let Some(&h) = handles.iter().find(|h| !self.handles_before_trigger.contains(h)) {
+            if let Some(&h) = handles
+                .iter()
+                .find(|h| !self.handles_before_trigger.contains(h))
+            {
                 return Ok(Some(h));
             }
             if Instant::now() >= deadline {
@@ -503,7 +519,11 @@ impl Camera {
     /// can still observe what the camera answers. Returns the raw
     /// response code; failures are not fatal to a session.
     pub fn probe_sdk_count(&mut self, value: i32) -> Result<u16> {
-        self.send_prop(ops::SET_DEVICE_PROP_VALUE, ops::PROP_SDK_COUNT, &value.to_le_bytes())
+        self.send_prop(
+            ops::SET_DEVICE_PROP_VALUE,
+            ops::PROP_SDK_COUNT,
+            &value.to_le_bytes(),
+        )
     }
 
     fn next_transaction(&mut self) -> u32 {
@@ -532,7 +552,12 @@ impl Camera {
         ResponseCode(resp.code).check()
     }
 
-    fn receive_data(&mut self, code: u16, params: &[u32], timeout: Duration) -> Result<(u16, Vec<u8>)> {
+    fn receive_data(
+        &mut self,
+        code: u16,
+        params: &[u32],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>)> {
         let xid = self.next_transaction();
         self.inner.command_only(code, xid, params)?;
         let data = self.inner.read_data(xid, timeout)?;
@@ -561,7 +586,8 @@ impl Camera {
     fn send_prop(&mut self, code: u16, prop: u16, data: &[u8]) -> Result<u16> {
         let xid = self.next_transaction();
         self.inner.command_only(code, xid, &[prop as u32])?;
-        self.inner.write_data(code, xid, data, Duration::from_millis(usb::USB_TIMEOUT_MS))?;
+        self.inner
+            .write_data(code, xid, data, Duration::from_millis(usb::USB_TIMEOUT_MS))?;
         let resp = self.inner.read_response(xid)?;
         Ok(resp.code)
     }

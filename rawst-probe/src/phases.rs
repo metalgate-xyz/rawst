@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rawst_link::ops;
 use rawst_link::profile::{
-    self, Profile, CELL_DYNAMIC_RANGE, CELL_EXPOSURE_BIAS, CELL_MONO_WARM_COOL,
-    CELL_FILE_TYPE, CELL_IMAGE_QUALITY, CELL_NOISE_REDUCTION, CELL_PORTRAIT_ENHANCER,
+    self, Profile, CELL_DYNAMIC_RANGE, CELL_EXPOSURE_BIAS, CELL_FILE_TYPE, CELL_IMAGE_QUALITY,
+    CELL_MONO_WARM_COOL, CELL_NOISE_REDUCTION, CELL_PORTRAIT_ENHANCER,
 };
 use rawst_link::usb;
 use rawst_link::Camera;
@@ -44,9 +44,7 @@ impl Probe {
                 ),
             );
             if let Ok(handle) = device.open() {
-                let name = handle
-                    .read_product_string_ascii(&desc)
-                    .unwrap_or_default();
+                let name = handle.read_product_string_ascii(&desc).unwrap_or_default();
                 self.log.line("usb", "product_string", &name);
             }
         }
@@ -57,7 +55,8 @@ impl Probe {
     /// has none), then log the camera's identity properties.
     pub fn phase_open(&mut self) -> Result<Camera> {
         let phase = "open";
-        let mut cam = Camera::open_unchecked().context("no camera found; connect one and switch it on")?;
+        let mut cam =
+            Camera::open_unchecked().context("no camera found; connect one and switch it on")?;
         self.log.line(phase, "opened_session", "1");
 
         for (tag, prop) in [
@@ -67,7 +66,8 @@ impl Probe {
         ] {
             match wire::prop_str(&mut cam, prop) {
                 Ok((code, s)) => {
-                    self.log.line(phase, tag, &format!("resp=0x{code:04X} value='{s}'"));
+                    self.log
+                        .line(phase, tag, &format!("resp=0x{code:04X} value='{s}'"));
                 }
                 Err(e) => self.log.error(phase, tag, &e),
             }
@@ -81,14 +81,19 @@ impl Probe {
             }
         }
         let (code, mode) = wire::prop_u16(&mut cam, ops::PROP_CAMERA_MODE)?;
-        self.log.line(phase, "camera_mode_u16", &format!("resp=0x{code:04X} value=0x{mode:04X}"));
+        self.log.line(
+            phase,
+            "camera_mode_u16",
+            &format!("resp=0x{code:04X} value=0x{mode:04X}"),
+        );
         let info = cam.device_info()?;
         let vendor: Vec<String> = info
             .operations_supported
             .iter()
             .map(|o| format!("0x{o:04X}"))
             .collect();
-        self.log.line(phase, "operations_supported", &vendor.join(" "));
+        self.log
+            .line(phase, "operations_supported", &vendor.join(" "));
         Ok(cam)
     }
 
@@ -136,14 +141,20 @@ impl Probe {
         self.log_profile(phase, "as_shot", &profile);
         let host_form = profile.to_host_write_form();
         self.log.hex(phase, "host_form_len", host_form.len() as u64);
-        self.log.artifact(phase, "host_write_form", &host_form, "bin");
+        self.log
+            .artifact(phase, "host_write_form", &host_form, "bin");
         self.log.line(
             phase,
             "num_params",
-            &format!("{}", u16::from_le_bytes(host_form[0..2].try_into().unwrap())),
+            &format!(
+                "{}",
+                u16::from_le_bytes(host_form[0..2].try_into().unwrap())
+            ),
         );
-        self.log.line(phase, "iop_code", &format!("'{}'", profile.iop_code()));
-        self.log.line(phase, "cell_count", &format!("{}", profile.cell_count()));
+        self.log
+            .line(phase, "iop_code", &format!("'{}'", profile.iop_code()));
+        self.log
+            .line(phase, "cell_count", &format!("{}", profile.cell_count()));
         self.as_shot = Some(profile);
         Ok(())
     }
@@ -189,12 +200,14 @@ impl Probe {
         let base = profile::read_settings(&profile);
         let mut view = base;
         view.file_type = format;
-        self.log.line(&phase, "patched_file_type", &format!("{:?}", format));
+        self.log
+            .line(&phase, "patched_file_type", &format!("{:?}", format));
 
         let t = Instant::now();
         profile::apply_settings(&mut profile, &view, &base, cam.product_name())?;
         cam.write_profile(&profile)?;
-        self.log.timed(&phase, "write_profile", t.elapsed().as_millis());
+        self.log
+            .timed(&phase, "write_profile", t.elapsed().as_millis());
 
         let t = Instant::now();
         cam.trigger_conversion(true)?;
@@ -203,18 +216,21 @@ impl Probe {
         let handle = cam
             .wait_for_result(Duration::from_secs(60))?
             .with_context(|| format!("{:?} conversion did not finish", format))?;
-        self.log.timed(&phase, "conversion_time", t.elapsed().as_millis());
+        self.log
+            .timed(&phase, "conversion_time", t.elapsed().as_millis());
         self.log.hex(&phase, "converted_handle", handle.into());
 
         let info = cam.object_info(handle)?;
-        self.log.hex(&phase, "ptp_object_format", info.object_format.into());
+        self.log
+            .hex(&phase, "ptp_object_format", info.object_format.into());
         self.log.hex(&phase, "object_size", info.object_size.into());
 
         let t = Instant::now();
         let data = cam.get_object(handle)?;
         self.log.timed(&phase, "getobject", t.elapsed().as_millis());
         self.log.dump(&phase, "converted_head", &data, 32);
-        self.log.artifact(&phase, "converted", &data, format.extension());
+        self.log
+            .artifact(&phase, "converted", &data, format.extension());
 
         let code = wire::delete_object_raw(cam, handle)?;
         self.log.hex(&phase, "delete_resp", code.into());
@@ -331,7 +347,8 @@ impl Probe {
                 .wait_for_result(Duration::from_secs(30))?
                 .with_context(|| format!("no conversion result for exposure {value}"))?;
             let thumb = cam.get_thumb(handle)?;
-            self.log.artifact(phase, &format!("render_{value}"), &thumb, "bin");
+            self.log
+                .artifact(phase, &format!("render_{value}"), &thumb, "bin");
             wire::delete_object_raw(cam, handle)?;
 
             cam.write_profile(&as_shot)?;
@@ -344,13 +361,19 @@ impl Probe {
 
     fn dump_handles(&mut self, phase: &str, tag: &str, cam: &mut Camera) -> Result<()> {
         let handles = cam.object_handles()?;
-        self.log.line(phase, &format!("handles_{tag}"), &format!("{handles:?}"));
+        self.log
+            .line(phase, &format!("handles_{tag}"), &format!("{handles:?}"));
         Ok(())
     }
 
     fn log_profile(&mut self, phase: &str, tag: &str, profile: &Profile) {
-        self.log.hex(phase, &format!("{tag}_len"), profile.as_bytes().len() as u64);
-        self.log.artifact(phase, &format!("{tag}_blob"), profile.as_bytes(), "bin");
+        self.log.hex(
+            phase,
+            &format!("{tag}_len"),
+            profile.as_bytes().len() as u64,
+        );
+        self.log
+            .artifact(phase, &format!("{tag}_blob"), profile.as_bytes(), "bin");
         for (name, value) in [
             ("file_type", profile.cell(CELL_FILE_TYPE)),
             ("image_quality", profile.cell(CELL_IMAGE_QUALITY)),

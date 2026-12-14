@@ -81,9 +81,7 @@ impl UsbCamera {
         let mut found = None;
         'outer: for iface in config.interfaces() {
             for setting in iface.descriptors() {
-                if setting.class_code() == CLASS_PTP
-                    && setting.sub_class_code() == SUBCLASS_PTP
-                {
+                if setting.class_code() == CLASS_PTP && setting.sub_class_code() == SUBCLASS_PTP {
                     let mut ep_in = None;
                     let mut ep_out = None;
                     let mut ep_int = None;
@@ -134,9 +132,7 @@ impl UsbCamera {
         if let Some(ep) = endpoint_int {
             let _ = handle.clear_halt(ep);
         }
-        let product = handle
-            .read_product_string_ascii(&desc)
-            .unwrap_or_default();
+        let product = handle.read_product_string_ascii(&desc).unwrap_or_default();
         Ok(Self {
             device,
             handle,
@@ -258,7 +254,10 @@ impl UsbCamera {
         if pkt.typ != Container::RESPONSE || pkt.transaction != transaction {
             return Err(Error::TruncatedPacket);
         }
-        Ok(Response { code: pkt.code, params: pkt.payload })
+        Ok(Response {
+            code: pkt.code,
+            params: pkt.payload,
+        })
     }
 
     fn write_all(&mut self, bytes: &[u8], timeout: Duration) -> Result<()> {

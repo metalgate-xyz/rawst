@@ -58,6 +58,9 @@ impl Error {
     /// must be re-opened: a USB error, or a container that was
     /// truncated or of an unknown type mid-stream.
     pub fn is_transport(&self) -> bool {
-        matches!(self, Error::Usb(_) | Error::TruncatedPacket | Error::UnknownContainer(_))
+        matches!(
+            self,
+            Error::Usb(_) | Error::TruncatedPacket | Error::UnknownContainer(_)
+        )
     }
 }
