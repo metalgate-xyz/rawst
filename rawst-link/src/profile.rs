@@ -358,8 +358,10 @@ pub fn read_settings(profile: &Profile) -> RawSettingsView {
 
 /// The typed view of a profile, with neutral values for cells the camera
 /// did not send. Used as the base for patching and as the TUI's panel
-/// state.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// state. The neutral values are camera-legal: the pane starts with
+/// values every body accepts, so resetting an empty pane never
+/// produces a sendable-less state.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawSettingsView {
     pub shooting_condition: i32,
     pub file_type: OutputFormat,
@@ -394,6 +396,50 @@ pub struct RawSettingsView {
     pub clarity: i32,
     pub digital_teleconv_on: bool,
     pub portrait_enhancer: PortraitEnhancer,
+}
+
+impl Default for RawSettingsView {
+    /// Neutral values every camera accepts. Two cells leave the
+    /// zero default: a plain 0 sits on no camera's dynamic-range
+    /// and Kelvin grids, so the neutral view carries DR 100 and
+    /// 5500 K instead.
+    fn default() -> Self {
+        Self {
+            dynamic_range: 100,
+            color_temperature: 5500,
+            ..Self {
+                shooting_condition: 0,
+                file_type: Default::default(),
+                image_size: 0,
+                image_quality: 0,
+                exposure_bias_milli_ev: 0,
+                dynamic_range: 0,
+                d_range_priority: Default::default(),
+                film_simulation: Default::default(),
+                grain: Default::default(),
+                wb_source: WhiteBalanceSource::default(),
+                white_balance: Default::default(),
+                wb_shift_r: 0,
+                wb_shift_b: 0,
+                color_temperature: 0,
+                highlight_tone: 0,
+                shadow_tone: 0,
+                color: 0,
+                sharpness: 0,
+                noise_reduction: 0,
+                lens_modulation_on: false,
+                color_space: Default::default(),
+                smooth_skin: Default::default(),
+                color_chrome: Default::default(),
+                color_chrome_blue: Default::default(),
+                mono_warm_cool: 0,
+                mono_green_magenta: 0,
+                clarity: 0,
+                digital_teleconv_on: false,
+                portrait_enhancer: Default::default(),
+            }
+        }
+    }
 }
 
 /// Which white balance the conversion uses: the RAF's own, or the mode
@@ -744,6 +790,17 @@ mod tests {
         assert_eq!(view.mono_warm_cool, 0);
         assert!(!view.digital_teleconv_on);
         assert_eq!(view.portrait_enhancer, PortraitEnhancer::Off);
+    }
+
+    #[test]
+    fn default_view_carries_supported_dr_and_kelvin() {
+        // The neutral view must sit on every grid: a plain 0 is on
+        // no camera's dynamic-range or Kelvin lists, so the Fixed
+        // defaults carry DR 100 and 5500 K and `R` never leaves the
+        // no-picture baseline unsupported.
+        let d = RawSettingsView::default();
+        assert_eq!(d.dynamic_range, 100);
+        assert_eq!(d.color_temperature, 5500);
     }
 
     #[test]

@@ -192,8 +192,7 @@ fn draw_row_filter(settings_ui: &mut SettingsUi, f: &mut Frame, screen: Rect) {
     f.render_stateful_widget(list, rows[2], &mut state);
 }
 
-/// The save flow overlay: the title prompt with a typing cursor, or
-/// the overwrite confirmation naming the existing url.
+/// The save flow overlay: the title prompt with a typing cursor.
 fn draw_save_flow(flow: &app::SaveFlow, f: &mut Frame, screen: Rect) {
     let area = floating_area(screen, 50, 7);
     f.render_widget(Clear, area);
@@ -201,11 +200,6 @@ fn draw_save_flow(flow: &app::SaveFlow, f: &mut Frame, screen: Rect) {
         app::SaveFlow::Title(text) => (
             " Save recipe: type a title ",
             format!("title: {text}▏"),
-            Style::default().fg(Color::Yellow),
-        ),
-        app::SaveFlow::Confirm { url } => (
-            " Recipe with this name exists ",
-            format!("{url}\ny: replace it, n: cancel, e: edit title"),
             Style::default().fg(Color::Yellow),
         ),
     };
@@ -217,6 +211,18 @@ fn draw_save_flow(flow: &app::SaveFlow, f: &mut Frame, screen: Rect) {
     f.render_widget(block, area);
     let para = Paragraph::new(body).style(style);
     f.render_widget(para, inner);
+}
+
+/// The pane title's mode label: Camera, Recipe, or Storage with its
+/// submode (`f` toggles Free from Caps).
+fn mode_label(mode: &app::Mode) -> String {
+    match mode {
+        app::Mode::Storage(pane) => match pane.submode {
+            app::StorageSubmode::Free => "Storage free".to_string(),
+            app::StorageSubmode::Caps => "Storage caps".to_string(),
+        },
+        other => other.title().to_string(),
+    }
 }
 
 fn pane_border(app: &App, pane: Focus) -> Style {
@@ -357,12 +363,19 @@ fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, are
                 },
                 None => (row.render)(&displayed, &settings_ui.caps),
             };
+            // A `*` marks a row the Free -> Caps snap moved to the
+            // as-shot value; editing the row clears it.
             let marker = if app.focus == Focus::Settings && i == settings_ui.selected {
                 "> "
             } else {
                 "  "
             };
-            let text = format!("{marker}{:<20} {}", row.label, value);
+            let snapped = if app.row_is_snapped(row.label) {
+                "*"
+            } else {
+                ""
+            };
+            let text = format!("{marker}{:<20} {}{snapped}", row.label, value);
             // Dark means one thing: the one editability rule refuses
             // the row in this mode — a Camera row without a session,
             // a caps-refused row in every mode, a metadata row
@@ -377,7 +390,7 @@ fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, are
         })
         .collect();
 
-    let mode = app.mode.title();
+    let mode = mode_label(&app.mode);
     // Camera mode needs the camera (its rows are the attached body's
     // as-shot display); Recipe and Storage work detached, so Detached
     // only names the subset of Camera behavior that waits for attach.
@@ -472,7 +485,7 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let text = if area.width >= 140 {
-        " a: attach | d: detach | m: mode | Tab: pane | Up/Down: move | Enter: open | Left/Right: edit | /: type value | p: preview | c: convert | r: field | R: all | s: save | q: quit"
+        " a: attach | d: detach | m: mode | Tab: pane | Up/Down: move | Enter: open | Left/Right: edit | /: type value | f: free/caps | p: preview | c: convert | r: field | R: all | s: save | q: quit"
     } else if area.width >= 100 {
         " a attach | d detach | m mode | Tab | Up/Down | Enter | Left/Right | / type | p prev | c conv | r/R reset | s save | q"
     } else {

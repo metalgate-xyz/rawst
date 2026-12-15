@@ -13,7 +13,10 @@ use rawst_link::settings::{
 use rawst_link::WhiteBalanceSource;
 
 use crate::caps::{self, Element, PropertyGroup};
-use crate::db::{url_for_title, RecipeDb, RecipeHit, RecipeMeta};
+#[cfg(test)]
+use crate::db::url_for_title;
+
+use crate::db::{RecipeDb, RecipeHit, RecipeMeta};
 
 /// One conversion the worker carries: the values the user changed,
 /// applied on top of the file's as-shot profile.
@@ -259,8 +262,8 @@ pub enum Mode {
     /// mode until something changes it.
     Recipe(RecipePane),
     /// The storage pane: the DB session. Its rows edit `base` too,
-    /// metadata included; the entry snapshot `r`/`R` reset to, the
-    /// session's metadata, and the in-flight save flow live here.
+    /// metadata included; the submode, the snapped-row marks, and
+    /// the in-flight save flow live here.
     Storage(EditPane),
 }
 
@@ -310,35 +313,25 @@ pub struct RecipePane {
     pub search: Option<RecipeSearch>,
 }
 
-/// The UI stores at Storage-mode entry: what `r`/`R` restore.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EntrySnapshot {
-    /// The value store at entry.
-    pub values: RawSettingsView,
-    /// The metadata store at entry.
-    pub meta: RecipeMeta,
+/// The Storage mode's two vocabularies: `Free` edits a recipe as a
+/// paper entry with the full value lists; `Caps` edits toward the
+/// connected body with its scoped lists. `f` toggles between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageSubmode {
+    #[default]
+    Free,
+    Caps,
 }
 
 /// The Storage mode's substate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditPane {
-    /// The UI stores at mode entry: `r`/`R` reset the shared stores
-    /// to this and the save states its diff against it. The values
-    /// being edited are `App::base` and `App::meta` themselves.
-    pub snapshot: EntrySnapshot,
+    pub submode: StorageSubmode,
+    /// The rows whose values the free -> caps snap replaced; each
+    /// entry renders a `*` until the row is edited.
+    pub snapped: Vec<&'static str>,
     /// The in-flight save flow.
     pub save: Option<SaveFlow>,
-}
-
-impl EditPane {
-    /// A storage session: the stores' entry values as the reset
-    /// snapshot.
-    fn fresh(values: RawSettingsView, meta: RecipeMeta) -> Self {
-        Self {
-            snapshot: EntrySnapshot { values, meta },
-            save: None,
-        }
-    }
 }
 
 /// The world the pane's rules read: whether a camera session feeds
@@ -366,12 +359,16 @@ pub enum RowClass {
 /// The one editability decision in the app: a row is bright exactly
 /// when the mode edits its class, the camera gate passes (Camera
 /// needs a session), and every capability element the row needs is
-/// offered by the attached body. Draw shades by it; step, Enter,
-/// `/`, and `r` refuse on it; nothing else decides.
+/// offered by the attached body. The Storage Free submode skips the
+/// capability gate: a paper recipe may state values no body offers.
+/// Draw shades by it; step, Enter, `/`, and `r` refuse on it;
+/// nothing else decides.
 pub fn row_is_editable(mode: &Mode, row: &Row, env: &Env) -> bool {
-    mode.edits(row.class)
-        && (!mode.requires_camera() || env.connected)
-        && caps_gate(env.caps, row.elements)
+    let caps_ok = match mode {
+        Mode::Storage(pane) if pane.submode == StorageSubmode::Free => true,
+        _ => caps_gate(env.caps, row.elements),
+    };
+    mode.edits(row.class) && (!mode.requires_camera() || env.connected) && caps_ok
 }
 
 /// The open recipe search in Recipe mode: the typed query, the FTS
@@ -426,29 +423,13 @@ impl RecipeSearch {
     }
 }
 
-/// The save flow (Storage mode, Ctrl+S): prompts for a title when
-/// the metadata is empty, then asks y/n when a recipe with the same
-/// url exists (replace on yes), else inserts. `e` at the
-/// confirmation goes back to editing the title.
+/// The save flow (Storage mode, Ctrl+S): prompts for a title, then
+/// inserts the values as a new recipe. Saving never overwrites: a
+/// title whose url already exists is an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveFlow {
-    /// Typing the title; Enter moves to the overwrite check (or the
-    /// insert when no same-url recipe exists).
+    /// Typing the title; Enter performs the insert.
     Title(String),
-    /// A recipe with this url exists: `y` replaces it, `n`/Esc
-    /// cancels, `e` goes back to editing the title.
-    Confirm { url: String },
-}
-
-/// The answer to the save flow's overwrite confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SaveAnswer {
-    /// Replace the existing row with the same url.
-    Yes,
-    /// Cancel the save entirely.
-    No,
-    /// Go back to editing the title.
-    EditTitle,
 }
 
 /// Fuzzy-rank `items` against `query`, case-insensitive: the
@@ -533,8 +514,8 @@ pub struct App {
     /// The one value store every mode shows and edits: the loaded
     /// file's as-shot values plus the user's edits (a loaded recipe
     /// writes its columns here at load, like any other edit).
-    /// Storage's `r`/`R` reset to its entry snapshot; Camera's to
-    /// the as-shot values.
+    /// Storage's `r`/`R` reset depends on its submode: as-shot in
+    /// Caps, the fixed defaults in Free. Camera's is as-shot.
     pub base: RawSettingsView,
     /// The one metadata store the Title/Sensor/Camera rows show: a
     /// loaded recipe writes it at load, the Storage save flow
@@ -549,6 +530,8 @@ pub struct App {
     /// per-field and global resets and the send's caps-refusal
     /// restoration.
     pub as_shot: RawSettingsView,
+    /// The DB id of the recipe the last load read.
+    pub loaded_recipe: Option<i64>,
     pub focus: Focus,
     /// The settings pane's state machine; each variant owns its
     /// substate and `cycle_mode` is the only transition.
@@ -587,6 +570,7 @@ impl App {
             base: RawSettingsView::default(),
             meta: RecipeMeta::default(),
             loaded_file: None,
+            loaded_recipe: None,
             as_shot: RawSettingsView::default(),
             focus: Focus::Files,
             mode: Mode::Camera,
@@ -746,16 +730,99 @@ impl App {
 
     /// Cycle the pane mode, the only mode transition: Camera ->
     /// Recipe -> Storage -> Camera. Cycling is navigation only: it
-    /// writes no values and no metadata. Storage snapshots both UI
-    /// stores at entry, so `r`/`R` there reach back to what the
-    /// stores held before the mode was entered.
+    /// writes no values and no metadata. Storage enters in Caps
+    /// when only a camera is connected, in Free when a recipe is
+    /// loaded or nothing is attached.
     pub fn cycle_mode(&mut self) {
         let mode = std::mem::replace(&mut self.mode, Mode::Camera);
         self.mode = match mode {
             Mode::Camera => Mode::Recipe(RecipePane::default()),
-            Mode::Recipe(_) => Mode::Storage(EditPane::fresh(self.base, self.meta.clone())),
+            Mode::Recipe(_) => Mode::Storage(EditPane {
+                submode: self.storage_entry_submode(),
+                snapped: Vec::new(),
+                save: None,
+            }),
             Mode::Storage(_) => Mode::Camera,
         };
+    }
+
+    /// The submode Storage enters with: Caps only when a camera is
+    /// attached and no recipe is loaded (the values head for the
+    /// body); Free when a recipe is loaded (the values head for the
+    /// DB) or nothing is attached.
+    fn storage_entry_submode(&self) -> StorageSubmode {
+        if self.camera.is_connected() && self.loaded_recipe.is_none() {
+            StorageSubmode::Caps
+        } else {
+            StorageSubmode::Free
+        }
+    }
+
+    /// Toggle the Storage submode with `f`. Free -> Caps snaps every
+    /// row whose value the attached body does not offer to the
+    /// as-shot value (the body's own; the fixed defaults with no
+    /// picture) and marks each snapped row with `*` until it is
+    /// edited. Caps -> Free only changes the vocabulary: the values
+    /// stay.
+    pub fn toggle_storage_submode(&mut self, settings_ui: &SettingsUi) {
+        let Mode::Storage(pane) = &mut self.mode else {
+            return;
+        };
+        match pane.submode {
+            StorageSubmode::Free => {
+                let Some(group) = settings_ui.caps.clone() else {
+                    return;
+                };
+                let scope = Some(group);
+                pane.snapped.clear();
+                let mut labels = Vec::new();
+                for row in &settings_ui.rows {
+                    if row.meta.is_some() {
+                        continue;
+                    }
+                    if !matches!(row.class, RowClass::Ordinary | RowClass::Capture) {
+                        continue;
+                    }
+                    if !caps_gate(&scope, row.elements) {
+                        continue;
+                    }
+                    let Some(supported) = row.supported else {
+                        continue;
+                    };
+                    if !supported(&self.base, &self.as_shot, &scope) {
+                        let Some(reset) = row.reset else {
+                            continue;
+                        };
+                        reset(&mut self.base, &self.as_shot);
+                        labels.push(row.label);
+                    }
+                }
+                pane.snapped = labels;
+                pane.submode = StorageSubmode::Caps;
+            }
+            StorageSubmode::Caps => {
+                pane.submode = StorageSubmode::Free;
+            }
+        }
+    }
+
+    /// Whether the pane marks the row's value as snapped: a row in
+    /// Storage's Caps submode whose value the free -> caps snap
+    /// replaced and that no edit has touched since.
+    pub fn row_is_snapped(&self, label: &str) -> bool {
+        match &self.mode {
+            Mode::Storage(pane) => {
+                pane.submode == StorageSubmode::Caps && pane.snapped.contains(&label)
+            }
+            _ => false,
+        }
+    }
+
+    /// Clear the row's snapped mark: the row was edited.
+    pub fn clear_snapped_mark(&mut self, label: &str) {
+        if let Mode::Storage(pane) = &mut self.mode {
+            pane.snapped.retain(|l| *l != label);
+        }
     }
 
     /// The values the pane displays and the camera is sent: the one
@@ -775,62 +842,91 @@ impl App {
         }
     }
 
-    /// Reset the highlighted settings row: to its as-shot value, or
-    /// in Storage to its entry value in the mode. A row bright in
-    /// this mode accepts the reset, a dark one is a no-op. The
-    /// metadata rows reset to the RecipeMeta of the same baseline;
-    /// every other row's reset restores its value cell only.
+    /// Reset the highlighted settings row to the mode's baseline
+    /// (`reset_base`): the as-shot value in Camera and Storage's
+    /// Caps submode, the default value in Storage's Free submode,
+    /// the loaded recipe's value in Recipe. A row bright in this
+    /// mode accepts the reset, a dark one is a no-op; in Recipe
+    /// the gate does not apply (restoring is not editing). A reset
+    /// clears the row's snapped mark.
     pub fn reset_field(&mut self, settings_ui: &SettingsUi) {
         let env = self.env(&settings_ui.caps);
         let base = self.reset_base();
         let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
             return;
         };
-        if !row_is_editable(&self.mode, row, &env) {
+        let can_reset =
+            row_is_editable(&self.mode, row, &env) || matches!(self.mode, Mode::Recipe(_));
+        if !can_reset {
             return;
         }
+        let label = row.label;
         if row.meta.is_some() {
             // A metadata row's reset restores the metadata store of
             // the same baseline (one identity, not three fields).
-            self.meta = base.meta;
+            self.meta = base.1;
+            self.clear_snapped_mark(label);
             return;
         }
         let Some(reset) = row.reset else {
             return;
         };
-        reset(&mut self.base, &base.values);
+        reset(&mut self.base, &base.0);
+        self.clear_snapped_mark(label);
     }
 
-    /// Reset every settings row: to the as-shot values, or in
-    /// Storage to its entry values. The metadata store resets with
-    /// them, to the same baseline: a reset restores both stores,
-    /// it does not half-undo.
+    /// Reset every settings row to the mode's baseline
+    /// (`reset_base`): both stores go, together, and the snapped
+    /// marks clear with them.
     pub fn reset_all(&mut self) {
-        let base = self.reset_base();
-        self.base = base.values;
-        self.meta = base.meta;
+        let (values, meta) = self.reset_base();
+        self.base = values;
+        self.meta = meta;
+        if let Mode::Storage(pane) = &mut self.mode {
+            pane.snapped.clear();
+        }
     }
 
     /// The baseline `r`/`R` reset both stores to in the active
-    /// mode: the entry snapshot in Storage, the as-shot values and
-    /// empty metadata elsewhere (as-shot carries no recipe
-    /// identity). Recipe has no reset: nothing on its pane accepts
-    /// one.
-    fn reset_base(&self) -> EntrySnapshot {
+    /// mode, as a (values, metadata) pair: the as-shot values in
+    /// Camera and Storage's Caps submode; in Recipe and Storage's
+    /// Free submode the last loaded recipe, reloaded from the DB
+    /// by the id the load read (`App::loaded_recipe`) — the reset
+    /// undoes hand edits, not the load. With nothing loaded the
+    /// Free baseline is the default view (a paper recipe has no
+    /// camera to answer to) and Recipe's is the as-shot values.
+    fn reset_base(&self) -> (RawSettingsView, RecipeMeta) {
+        let loaded_recipe = self.recipe_id_for_meta().and_then(|id| {
+            self.db
+                .as_ref()
+                .and_then(|db| db.load(id))
+                .map(|loaded| (loaded.values_over(&self.as_shot), loaded.meta))
+        });
         match &self.mode {
-            Mode::Storage(pane) => pane.snapshot.clone(),
-            Mode::Camera | Mode::Recipe(_) => EntrySnapshot {
-                values: self.as_shot,
-                meta: RecipeMeta::default(),
+            Mode::Camera => (self.as_shot, RecipeMeta::default()),
+            Mode::Storage(pane) => match pane.submode {
+                StorageSubmode::Caps => (self.as_shot, RecipeMeta::default()),
+                StorageSubmode::Free => {
+                    loaded_recipe.unwrap_or((RawSettingsView::default(), RecipeMeta::default()))
+                }
             },
+            Mode::Recipe(_) => loaded_recipe.unwrap_or((self.as_shot, RecipeMeta::default())),
         }
+    }
+
+    /// The id of the last loaded recipe, if any: urls are scraped
+    /// sources and titles are not unique, so the load's own id is
+    /// the only key that names the row.
+    fn recipe_id_for_meta(&self) -> Option<i64> {
+        self.loaded_recipe
     }
 
     /// Step the highlighted row, gated by the one editability rule:
     /// a dark row's key is a no-op. A bright value row's step writes
     /// the one store; Recipe has no bright rows, so nothing steps
-    /// there. Sensor and Camera step through their DB choice lists;
-    /// the Title has nothing to step (its text comes from `/`).
+    /// there. Sensor and Camera step through the caps camera list
+    /// and its sensor generations; the Title has nothing to step
+    /// (its text comes from `/`).
     pub fn step_row(&mut self, settings_ui: &SettingsUi, dir: i32) {
         let env = self.env(&settings_ui.caps);
         let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
@@ -839,16 +935,18 @@ impl App {
         if !row_is_editable(&self.mode, row, &env) {
             return;
         }
+        let label = row.label;
         match row.meta {
             Some(MetaField::Title) => {}
             Some(MetaField::Sensor) => {
-                self.meta.sensor = stepped_choice(&self.meta.sensor, &settings_ui.sensors, dir);
+                self.meta.sensor = stepped_choice(&self.meta.sensor, &caps::sensors(), dir);
             }
             Some(MetaField::Camera) => {
-                self.meta.camera = stepped_choice(&self.meta.camera, &settings_ui.cameras, dir);
+                self.meta.camera = stepped_choice(&self.meta.camera, &caps::cameras(), dir);
             }
             None => (row.step)(&mut self.base, dir, &settings_ui.caps),
         }
+        self.clear_snapped_mark(label);
     }
 
     /// Apply the open `/` prompt to its row, gated by the same rule;
@@ -884,7 +982,71 @@ impl App {
             return Ok(());
         };
         (typed.apply)(&mut self.base, value, &settings_ui.caps);
+        self.clear_snapped_mark(row.label);
         Ok(())
+    }
+
+    /// Open the `/` filter over the highlighted row's choice list
+    /// (`Row.list`), scoped by the mode (the attached group in
+    /// Camera, the full list in Storage). Dark rows refuse, like a
+    /// dark row's step. Returns false when the row takes no filter,
+    /// so the caller can fall through to the typed prompt.
+    pub fn open_row_filter(&mut self, settings_ui: &mut SettingsUi) -> bool {
+        let env = self.env(&settings_ui.caps);
+        let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
+            return false;
+        };
+        if !row_is_editable(&self.mode, row, &env) {
+            return false;
+        }
+        let Some(list) = row.list else {
+            return false;
+        };
+        let scope = self.value_scope(&settings_ui.caps);
+        let current = (list.current)(&self.base, &self.meta, &scope);
+        let values = (list.values)(&scope);
+        match RowFilter::open(settings_ui.selected, &current, values) {
+            Some(filter) => {
+                settings_ui.row_filter = Some(filter);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The scope a value row is edited against: the attached group
+    /// in Camera and Storage's Caps submode (the caps-filtered
+    /// values), None in Free submode (every value the settings
+    /// tables hold).
+    fn value_scope(&self, caps: &Option<PropertyGroup>) -> Option<PropertyGroup> {
+        match &self.mode {
+            Mode::Camera => caps.clone(),
+            Mode::Storage(pane) if pane.submode == StorageSubmode::Caps => caps.clone(),
+            _ => None,
+        }
+    }
+
+    /// Apply the open row filter's highlighted entry through the
+    /// row's own `Choices::set` hook. Closing with nothing
+    /// highlighted applies nothing. Returns false when no filter is
+    /// open, so the caller can fall through.
+    pub fn apply_row_filter(&mut self, settings_ui: &mut SettingsUi) -> bool {
+        let Some(filter) = settings_ui.row_filter.take() else {
+            return false;
+        };
+        let Some(choice) = filter.highlighted().map(str::to_string) else {
+            return true;
+        };
+        let Some(row) = settings_ui.rows.get(filter.row) else {
+            return true;
+        };
+        let Some(list) = row.list else {
+            return true;
+        };
+        let scope = self.value_scope(&settings_ui.caps);
+        (list.set)(&mut self.base, &mut self.meta, &choice, &scope);
+        self.clear_snapped_mark(row.label);
+        true
     }
 
     /// Open the recipe search prompt in Recipe mode. Returns false in
@@ -978,16 +1140,18 @@ impl App {
         // the stores are the UI.
         self.meta = loaded.meta.clone();
         self.base = loaded.values_over(&self.base);
+        // Remember which row was read: the Recipe-mode reset
+        // reloads by this id, the shortcut back to the loaded
+        // recipe.
+        self.loaded_recipe = Some(id);
         // The recipe's values now hold; close the search so a second
         // `/` or further typing cannot silently drop the load.
         pane.search = None;
     }
 
-    /// Start the save flow in Storage mode: prompt for the title
-    /// when the metadata is empty, else jump straight to the
-    /// overwrite check. Returns false outside Storage mode or with
-    /// no settings DB, so the caller can warn instead of silently
-    /// ignoring the key.
+    /// Start the save flow in Storage mode: prompt for the title.
+    /// Returns false outside Storage mode or with no settings DB,
+    /// so the caller can warn instead of silently ignoring the key.
     pub fn start_save(&mut self) -> bool {
         let db_present = self.db.is_some();
         let Some(pane) = Self::edit_pane(&mut self.mode) else {
@@ -996,22 +1160,8 @@ impl App {
         if !db_present {
             return false;
         };
-        let title = self.meta.title.trim().to_string();
-        if title.is_empty() {
-            pane.save = Some(SaveFlow::Title(String::new()));
-        } else {
-            // The DB read cannot overlap the mode borrow; compute
-            // the flow from the title alone.
-            let flow = confirm_flow_for(self.db.as_ref(), &title);
-            pane.save = flow;
-        }
+        pane.save = Some(SaveFlow::Title(String::new()));
         true
-    }
-
-    /// The save stage for a title: the overwrite confirmation when a
-    /// recipe with the same url exists, else the insert.
-    fn confirm_flow_for(&self, title: &str) -> Option<SaveFlow> {
-        confirm_flow_for(self.db.as_ref(), title)
     }
 
     /// Push one character into the open title prompt.
@@ -1032,19 +1182,17 @@ impl App {
         }
     }
 
-    /// Submit the typed title: with no same-url recipe this lands the
-    /// insert directly; an existing url moves to the confirmation.
-    /// A whitespace-only title stays in the prompt. The camera
-    /// prefills from the attached model when present.
+    /// Submit the typed title. Saving always inserts a new recipe;
+    /// a title whose url already exists is an error, the user picks
+    /// another title. A whitespace-only title stays in the prompt.
+    /// The camera prefills from the attached model when present.
     pub fn save_title_submit(&mut self) -> Result<Option<String>, String> {
         // Capture the pane's data before the DB reads: the mode
         // borrow and the self reads cannot overlap.
-        let Some((text, snapshot)) =
-            Self::edit_pane(&mut self.mode).and_then(|pane| match pane.save.take() {
-                Some(SaveFlow::Title(text)) => Some((text, pane.snapshot.values)),
-                _ => None,
-            })
-        else {
+        let Some(text) = Self::edit_pane(&mut self.mode).and_then(|pane| match pane.save.take() {
+            Some(SaveFlow::Title(text)) => Some(text),
+            _ => None,
+        }) else {
             return Ok(None);
         };
         let title = text.trim().to_string();
@@ -1059,42 +1207,8 @@ impl App {
         if let Some(model) = self.attached_model() {
             meta.camera = model;
         }
-        if let Some(flow) = self.confirm_flow_for(&title) {
-            if let Some(pane) = Self::edit_pane(&mut self.mode) {
-                pane.save = Some(flow);
-            }
-            return Ok(None);
-        }
-        let saved = self.save_insert(&meta, &snapshot)?;
+        let saved = self.save_insert(&meta)?;
         self.meta = meta;
-        Ok(Some(saved))
-    }
-
-    /// Answer the overwrite confirmation and, when it lands on save,
-    /// perform the insert: `y` saves (replacing the existing row with
-    /// the same url), `n`/Esc cancels, `e` goes back to editing the
-    /// title prefilled with the current one. Returns the saved title
-    /// on success for the status line.
-    pub fn save_confirm(&mut self, answer: SaveAnswer) -> Result<Option<String>, String> {
-        let snapshot = match (&mut self.mode, answer) {
-            (Mode::Storage(pane), SaveAnswer::EditTitle) => {
-                let text = self.meta.title.trim().to_string();
-                pane.save = Some(SaveFlow::Title(text));
-                return Ok(None);
-            }
-            (Mode::Storage(pane), SaveAnswer::No) => {
-                pane.save = None;
-                let reason = "save cancelled".to_string();
-                self.warning = Some((reason, Instant::now()));
-                return Ok(None);
-            }
-            (Mode::Storage(pane), SaveAnswer::Yes) => pane.snapshot.values,
-            _ => return Ok(None),
-        };
-        let saved = self.save_insert(&self.meta, &snapshot)?;
-        if let Some(pane) = Self::edit_pane(&mut self.mode) {
-            pane.save = None;
-        }
         Ok(Some(saved))
     }
 
@@ -1106,16 +1220,12 @@ impl App {
         }
     }
 
-    /// Perform the insert the save flow arrived at: the store's
-    /// current values against the entry snapshot, with the current
-    /// metadata. Saving never touches the loaded file; its as-shot
-    /// values stay as they are. Returns the saved title for the
-    /// status line.
-    fn save_insert(
-        &self,
-        meta: &crate::db::RecipeMeta,
-        snapshot: &RawSettingsView,
-    ) -> Result<String, String> {
+    /// Perform the save's insert: the store's current values as a
+    /// new recipe, diffed against the as-shot values (the fixed
+    /// defaults with no picture loaded). Saving never touches the
+    /// loaded file or any existing recipe. Returns the saved title
+    /// for the status line.
+    fn save_insert(&self, meta: &crate::db::RecipeMeta) -> Result<String, String> {
         let title = meta.title.trim().to_string();
         if title.is_empty() {
             return Err("no title".to_string());
@@ -1123,7 +1233,7 @@ impl App {
         let Some(db) = self.db.as_ref() else {
             return Err("no settings DB".to_string());
         };
-        db.save(meta, &self.base, snapshot)
+        db.save(meta, &self.base, &self.as_shot)
             .map_err(|e| e.to_string())?;
         Ok(title)
     }
@@ -1211,16 +1321,6 @@ impl App {
     }
 }
 
-/// The save stage for a title: the overwrite confirmation when a
-/// recipe with the same url exists, else the insert.
-fn confirm_flow_for(db: Option<&RecipeDb>, title: &str) -> Option<SaveFlow> {
-    let url = url_for_title(title);
-    match db {
-        Some(db) if db.existing_for_url(&url).is_some() => Some(SaveFlow::Confirm { url }),
-        _ => None,
-    }
-}
-
 /// Typed input for a row: how the `/` prompt prefills from the current
 /// value, and how a typed number lands on the row's grid.
 #[derive(Clone, Copy)]
@@ -1230,6 +1330,21 @@ pub struct TypedValue {
     /// Parse-and-clamp the typed number into the settings.
     pub apply: fn(&mut RawSettingsView, i32, &Option<PropertyGroup>),
 }
+
+/// The `/` filter's hooks on a row with a fixed choice list: how the
+/// current value labels itself, the list itself, and how a picked
+/// label lands. All three read the mode's scope (the capability
+/// group in Camera, None for the full lists in Storage).
+#[derive(Clone, Copy)]
+pub struct Choices {
+    pub current: fn(&RawSettingsView, &RecipeMeta, &Option<PropertyGroup>) -> String,
+    pub values: fn(&Option<PropertyGroup>) -> Vec<String>,
+    pub set: fn(&mut RawSettingsView, &mut RecipeMeta, &str, &Option<PropertyGroup>),
+}
+
+/// Whether a view holds a value this row's owner accepts: the
+/// edited view, the unedited baseline, and the capability scope.
+pub type Supported = fn(&RawSettingsView, &RawSettingsView, &Option<PropertyGroup>) -> bool;
 
 /// One editable row in the settings pane: a label, a way to show the
 /// current value, a way to step it left or right, and the as-shot
@@ -1246,6 +1361,11 @@ pub struct Row {
     /// The `/` prompt's hooks; None on rows that do not take a plain
     /// number.
     pub typed: Option<TypedValue>,
+    /// The `/` filter's hooks; None on rows without a choice list.
+    pub list: Option<Choices>,
+    /// Whether a view holds a value this row's owner accepts, for
+    /// the Storage -> Camera guard. None on rows without a rule.
+    pub supported: Option<Supported>,
     /// What kind of row this is, the one input to the pane's mode
     /// rules (`row_is_editable`): a row says what it is, not when it
     /// is editable.
@@ -1297,24 +1417,8 @@ pub struct SettingsUi {
     pub caps: Option<PropertyGroup>,
     /// The open `/` prompt, when a value is being typed.
     pub prompt: Option<Prompt>,
-    /// The open `/` row filter (Sensor/Camera).
+    /// The open `/` row filter.
     pub row_filter: Option<RowFilter>,
-    /// The Sensor row's choice list: the DB's distinct sensor tokens.
-    pub sensors: Vec<String>,
-    /// The Camera row's choice list: the DB's distinct camera models.
-    pub cameras: Vec<String>,
-}
-
-impl SettingsUi {
-    /// Remember the choice lists the metadata rows step through. The
-    /// DB's own values are the vocabulary; calling with None (no DB)
-    /// leaves the rows unsteppable, like every other DB-dead action.
-    pub fn set_choice_lists(&mut self, db: Option<&RecipeDb>) {
-        if let Some(db) = db {
-            self.sensors = db.sensors();
-            self.cameras = db.cameras();
-        }
-    }
 }
 
 /// The open `/` prompt: the row it edits and the raw text so far.
@@ -1674,10 +1778,9 @@ fn kelvin_preset_index(value: i32) -> usize {
 impl SettingsUi {
     /// Open the `/` prompt on the highlighted row. Number rows offer
     /// the typed-number prompt; the Title row offers free text (a
-    /// recipe's name is not a list). Sensor and Camera are choice
-    /// lists: their `/` opens the list filter instead
-    /// (`open_row_filter`). Returns false when the row takes
-    /// none, so the caller can say so.
+    /// recipe's name is not a list). Rows with a `list` take the
+    /// filter instead (`App::open_row_filter`). Returns false when
+    /// the row takes none, so the caller can warn.
     pub fn open_prompt(&mut self, settings: &RawSettingsView, meta: &RecipeMeta) -> bool {
         let Some(row) = self.rows.get(self.selected) else {
             return false;
@@ -1695,51 +1798,6 @@ impl SettingsUi {
         self.prompt = Some(Prompt::open(self.selected, current));
         true
     }
-
-    /// Open the `/` filter over the highlighted metadata row's
-    /// choice list (Sensor or Camera), with the highlight starting
-    /// on the row's current value when the list holds it. Returns
-    /// false when the row is not a choice-list row or its list is
-    /// empty (no DB), so the caller can warn instead.
-    pub fn open_row_filter(&mut self, meta: &RecipeMeta) -> bool {
-        let Some(row) = self.rows.get(self.selected) else {
-            return false;
-        };
-        let (current, choices) = match row.meta {
-            Some(MetaField::Sensor) => (meta.sensor.clone(), self.sensors.clone()),
-            Some(MetaField::Camera) => (meta.camera.clone(), self.cameras.clone()),
-            _ => return false,
-        };
-        match RowFilter::open(self.selected, &current, choices) {
-            Some(filter) => {
-                self.row_filter = Some(filter);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Apply the open row filter's highlighted entry to its
-    /// field: plain edit of the one metadata cell. Closing with
-    /// nothing highlighted applies nothing. Returns false when no
-    /// filter is open, so the caller can fall through.
-    pub fn apply_row_filter(&mut self, meta: &mut RecipeMeta) -> bool {
-        let Some(filter) = self.row_filter.take() else {
-            return false;
-        };
-        let Some(choice) = filter.highlighted().map(str::to_string) else {
-            return true;
-        };
-        let Some(row) = self.rows.get(filter.row) else {
-            return true;
-        };
-        match row.meta {
-            Some(MetaField::Sensor) => meta.sensor = choice,
-            Some(MetaField::Camera) => meta.camera = choice,
-            _ => {}
-        }
-        true
-    }
 }
 
 /// All 29 pane rows, each tagged with the capability element(s) that
@@ -1748,14 +1806,16 @@ fn all_rows() -> Vec<Row> {
     vec![
         // Metadata rows: recipe identity, carried by `App::meta`, not
         // by RawSettingsView. Bright only in Storage; their step and
-        // typed hooks are stubs — `step_row` and `apply_prompt` route
-        // metadata rows through the stores (`row.meta` decides).
+        // typed hooks are stubs. Sensor and Camera carry their `/`
+        // filter lists here; Title takes free text through the prompt.
         Row {
             label: "Title",
             render: |_s, _caps| String::new(),
             step: |_s, _d, _caps| {},
             reset: None,
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Metadata,
             meta: Some(MetaField::Title),
             elements: &[],
@@ -1766,6 +1826,12 @@ fn all_rows() -> Vec<Row> {
             step: |_s, _d, _caps| {},
             reset: None,
             typed: None,
+            list: Some(Choices {
+                current: |_s, m, _caps| m.sensor.clone(),
+                values: |_caps| caps::sensors(),
+                set: |_s, m, label, _caps| m.sensor = label.to_string(),
+            }),
+            supported: None,
             class: RowClass::Metadata,
             meta: Some(MetaField::Sensor),
             elements: &[],
@@ -1776,6 +1842,19 @@ fn all_rows() -> Vec<Row> {
             step: |_s, _d, _caps| {},
             reset: None,
             typed: None,
+            list: Some(Choices {
+                current: |_s, m, _caps| m.camera.clone(),
+                values: |_caps| caps::cameras(),
+                // Picking a camera fills its sensor too: the caps
+                // table pairs them 1:1.
+                set: |_s, m, label, _caps| {
+                    m.camera = label.to_string();
+                    if let Some(sensor) = caps::sensor_of(label) {
+                        m.sensor = sensor.to_string();
+                    }
+                },
+            }),
+            supported: None,
             class: RowClass::Metadata,
             meta: Some(MetaField::Camera),
             elements: &[],
@@ -1796,6 +1875,29 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(file_type)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, caps| {
+                    format_list(caps)
+                        .iter()
+                        .find(|v| **v == s.file_type)
+                        .map(|v| v.label().to_string())
+                        .unwrap_or_default()
+                },
+                values: |caps| {
+                    format_list(caps)
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect()
+                },
+                set: |s, _m, label, caps| {
+                    if let Some(v) = format_list(caps).iter().find(|v| v.label() == label) {
+                        s.file_type = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, caps| {
+                e.file_type == k.file_type || format_list(caps).contains(&e.file_type)
+            }),
             class: RowClass::OutputFormat,
             meta: None,
             elements: &["FileType"],
@@ -1819,6 +1921,30 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(film_simulation)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, caps| {
+                    film_list(caps)
+                        .iter()
+                        .find(|v| **v == s.film_simulation)
+                        .map(|v| v.label().to_string())
+                        .unwrap_or_default()
+                },
+                values: |caps| {
+                    film_list(caps)
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect()
+                },
+                set: |s, _m, label, caps| {
+                    if let Some(v) = film_list(caps).iter().find(|v| v.label() == label) {
+                        s.film_simulation = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, caps| {
+                e.film_simulation == k.film_simulation
+                    || film_list(caps).contains(&e.film_simulation)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["FilmSimulation"],
@@ -1859,6 +1985,43 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(wb_reset),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, caps| {
+                    if s.wb_source == WhiteBalanceSource::AsShot {
+                        "As Shot".to_string()
+                    } else {
+                        wb_list(caps)
+                            .iter()
+                            .find(|v| **v == s.white_balance)
+                            .map(|v| v.label().to_string())
+                            .unwrap_or_default()
+                    }
+                },
+                values: |caps| {
+                    let labels: Vec<String> = wb_list(caps)
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect();
+                    labels
+                },
+                set: |s, _m, label, caps| {
+                    if label == "As Shot" {
+                        s.wb_source = WhiteBalanceSource::AsShot;
+                        return;
+                    }
+                    if let Some(v) = wb_list(caps).iter().find(|v| v.label() == label) {
+                        s.wb_source = WhiteBalanceSource::CameraMode;
+                        s.white_balance = *v;
+                    }
+                },
+            }),
+            // The pair travels together: both cells match the
+            // baseline, or the mode is one the body offers.
+            supported: Some(|e, k, caps| {
+                (e.wb_source == k.wb_source && e.white_balance == k.white_balance)
+                    || (e.wb_source == WhiteBalanceSource::AsShot
+                        || wb_list(caps).contains(&e.white_balance))
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["WhiteBalance"],
@@ -1910,6 +2073,20 @@ fn all_rows() -> Vec<Row> {
                     };
                 },
             }),
+            list: None,
+            supported: Some(|e, k, caps| {
+                if e.color_temperature == k.color_temperature {
+                    return true;
+                }
+                match variant(caps, "WBColorTemp") {
+                    Some("Std2") => {
+                        e.color_temperature % 10 == 0
+                            && (KELVIN_MIN..=KELVIN_MAX).contains(&e.color_temperature)
+                    }
+                    Some("Std1") => WB_KELVIN_PRESETS.contains(&e.color_temperature),
+                    _ => (KELVIN_MIN..=KELVIN_MAX).contains(&e.color_temperature),
+                }
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["WBColorTemp"],
@@ -1920,6 +2097,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.wb_shift_r = clamp(s.wb_shift_r + d, -9, 9),
             reset: Some(field_reset!(wb_shift_r)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &["WBShift_RB"],
@@ -1930,6 +2109,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.wb_shift_b = clamp(s.wb_shift_b + d, -9, 9),
             reset: Some(field_reset!(wb_shift_b)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &["WBShift_RB"],
@@ -1948,6 +2129,11 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(exposure_bias_milli_ev)),
             typed: None,
+            list: None,
+            supported: Some(|e, k, caps| {
+                e.exposure_bias_milli_ev == k.exposure_bias_milli_ev
+                    || exposure_grid(caps).contains(&e.exposure_bias_milli_ev)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["ExposureBias"],
@@ -1960,6 +2146,11 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(highlight_tone)),
             typed: None,
+            list: None,
+            supported: Some(|e, k, caps| {
+                e.highlight_tone == k.highlight_tone
+                    || step_tone(e.highlight_tone, 0, caps, "HighlightTone") == e.highlight_tone
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["HighlightTone"],
@@ -1970,6 +2161,11 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, caps| s.shadow_tone = step_tone(s.shadow_tone, d, caps, "ShadowTone"),
             reset: Some(field_reset!(shadow_tone)),
             typed: None,
+            list: None,
+            supported: Some(|e, k, caps| {
+                e.shadow_tone == k.shadow_tone
+                    || step_tone(e.shadow_tone, 0, caps, "ShadowTone") == e.shadow_tone
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["ShadowTone"],
@@ -1980,6 +2176,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.color = clamp(s.color + d, -4, 4),
             reset: Some(field_reset!(color)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &[],
@@ -1990,6 +2188,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.sharpness = clamp(s.sharpness + d, -4, 4),
             reset: Some(field_reset!(sharpness)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &[],
@@ -2000,6 +2200,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.noise_reduction = clamp(s.noise_reduction + d, -4, 4),
             reset: Some(field_reset!(noise_reduction)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &["NoiseReduction"],
@@ -2036,6 +2238,31 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(grain)),
             typed: None,
+            list: Some(Choices {
+                // The strength axis: Off/Weak/Strong. The Large
+                // variants belong to the size row; `set` keeps the
+                // size the current value carries.
+                current: |s, _m, _caps| {
+                    let base = match s.grain {
+                        Grain::WeakLarge => Grain::WeakSmall,
+                        Grain::StrongLarge => Grain::StrongSmall,
+                        g => g,
+                    };
+                    base.label().to_string()
+                },
+                values: |_caps| vec!["Off".into(), "Weak".into(), "Strong".into()],
+                set: |s, _m, label, _caps| {
+                    let keep_large = matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge);
+                    s.grain = match label {
+                        "Off" => Grain::Off,
+                        "Weak" if keep_large => Grain::WeakLarge,
+                        "Weak" => Grain::WeakSmall,
+                        _ if keep_large => Grain::StrongLarge,
+                        _ => Grain::StrongSmall,
+                    };
+                },
+            }),
+            supported: Some(|e, k, caps| e.grain == k.grain || grain_list(caps).contains(&e.grain)),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["GrainEffect"],
@@ -2078,6 +2305,53 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(grain)),
             typed: None,
+            list: Some(Choices {
+                // The size axis: Small/Large on Std2 bodies, where
+                // grain_list offers Large; Std1 offers only the
+                // single Off entry. `set` keeps the strength the
+                // current value carries.
+                current: |s, _m, caps| {
+                    let large = grain_list(caps)
+                        .iter()
+                        .any(|v| matches!(v, Grain::StrongLarge));
+                    if s.grain == Grain::Off {
+                        "Off".to_string()
+                    } else if large && matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge) {
+                        "Large".to_string()
+                    } else {
+                        "Small".to_string()
+                    }
+                },
+                values: |caps| {
+                    let large = grain_list(caps)
+                        .iter()
+                        .any(|v| matches!(v, Grain::StrongLarge));
+                    if large {
+                        vec!["Small".into(), "Large".into()]
+                    } else {
+                        vec!["Off".into()]
+                    }
+                },
+                set: |s, _m, label, _caps| {
+                    let to_large = |g: Grain| match g {
+                        Grain::WeakSmall => Grain::WeakLarge,
+                        Grain::StrongSmall => Grain::StrongLarge,
+                        g => g,
+                    };
+                    match label {
+                        "Large" => s.grain = to_large(s.grain),
+                        "Small" => {
+                            s.grain = match s.grain {
+                                Grain::WeakLarge => Grain::WeakSmall,
+                                Grain::StrongLarge => Grain::StrongSmall,
+                                g => g,
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            }),
+            supported: Some(|e, k, caps| e.grain == k.grain || grain_list(caps).contains(&e.grain)),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["GrainEffect"],
@@ -2094,6 +2368,18 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(color_chrome)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.color_chrome.label().to_string(),
+                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
+                set: |s, _m, label, _caps| {
+                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
+                        s.color_chrome = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.color_chrome == k.color_chrome || EFFECTS.contains(&e.color_chrome)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["ChromeEffect"],
@@ -2110,6 +2396,18 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(color_chrome_blue)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.color_chrome_blue.label().to_string(),
+                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
+                set: |s, _m, label, _caps| {
+                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
+                        s.color_chrome_blue = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.color_chrome_blue == k.color_chrome_blue || EFFECTS.contains(&e.color_chrome_blue)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["ColorChromeBlue"],
@@ -2126,6 +2424,18 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(smooth_skin)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.smooth_skin.label().to_string(),
+                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
+                set: |s, _m, label, _caps| {
+                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
+                        s.smooth_skin = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.smooth_skin == k.smooth_skin || EFFECTS.contains(&e.smooth_skin)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["SmoothSkinEffect"],
@@ -2136,6 +2446,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.clarity = clamp(s.clarity + d, -5, 5),
             reset: Some(field_reset!(clarity)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &["Clarity"],
@@ -2152,6 +2464,24 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(portrait_enhancer)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.portrait_enhancer.label().to_string(),
+                values: |_caps| {
+                    PORTRAIT_ENHANCERS
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect()
+                },
+                set: |s, _m, label, _caps| {
+                    if let Some(v) = PORTRAIT_ENHANCERS.iter().find(|v| v.label() == label) {
+                        s.portrait_enhancer = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.portrait_enhancer == k.portrait_enhancer
+                    || PORTRAIT_ENHANCERS.contains(&e.portrait_enhancer)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["PortraitEnhancer"],
@@ -2168,6 +2498,11 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(mono_warm_cool)),
             typed: None,
+            list: None,
+            supported: Some(|e, k, caps| {
+                e.mono_warm_cool == k.mono_warm_cool
+                    || e.mono_warm_cool.abs() <= mono_dial_max(caps)
+            }),
             class: RowClass::Ordinary,
             meta: None,
             elements: &["MonochromaticColor", "BlackImageTone"],
@@ -2178,6 +2513,8 @@ fn all_rows() -> Vec<Row> {
             step: |s, d, _caps| s.mono_green_magenta = clamp(s.mono_green_magenta + d, -18, 18),
             reset: Some(field_reset!(mono_green_magenta)),
             typed: None,
+            list: None,
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &["MonochromaticColor"],
@@ -2194,6 +2531,25 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(color_space)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.color_space.label().to_string(),
+                values: |_caps| {
+                    [ColorSpace::Srgb, ColorSpace::AdobeRgb]
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect()
+                },
+                set: |s, _m, label, _caps| {
+                    s.color_space = if label == ColorSpace::AdobeRgb.label() {
+                        ColorSpace::AdobeRgb
+                    } else {
+                        ColorSpace::Srgb
+                    };
+                },
+            }),
+            // Both color spaces are universal: a connected camera
+            // accepts either.
+            supported: None,
             class: RowClass::Ordinary,
             meta: None,
             elements: &[],
@@ -2213,6 +2569,29 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(dynamic_range)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| {
+                    // A cell off the list (the default 0) shows as
+                    // 100, the value a right-step lands on.
+                    let v = if DR_STEPS.contains(&s.dynamic_range) {
+                        s.dynamic_range
+                    } else {
+                        100
+                    };
+                    v.to_string()
+                },
+                values: |_caps| DR_STEPS.iter().map(|v| v.to_string()).collect(),
+                set: |s, _m, label, _caps| {
+                    if let Ok(v) = label.parse::<i32>() {
+                        if DR_STEPS.contains(&v) {
+                            s.dynamic_range = v;
+                        }
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.dynamic_range == k.dynamic_range || DR_STEPS.contains(&e.dynamic_range)
+            }),
             class: RowClass::Capture,
             meta: None,
             elements: &["DynamicRange"],
@@ -2229,6 +2608,24 @@ fn all_rows() -> Vec<Row> {
             },
             reset: Some(field_reset!(d_range_priority)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| s.d_range_priority.label().to_string(),
+                values: |_caps| {
+                    DRANGE_PRIORITIES
+                        .iter()
+                        .map(|v| v.label().to_string())
+                        .collect()
+                },
+                set: |s, _m, label, _caps| {
+                    if let Some(v) = DRANGE_PRIORITIES.iter().find(|v| v.label() == label) {
+                        s.d_range_priority = *v;
+                    }
+                },
+            }),
+            supported: Some(|e, k, _caps| {
+                e.d_range_priority == k.d_range_priority
+                    || DRANGE_PRIORITIES.contains(&e.d_range_priority)
+            }),
             class: RowClass::Capture,
             meta: None,
             elements: &["WideDynamicRange"],
@@ -2239,6 +2636,12 @@ fn all_rows() -> Vec<Row> {
             step: |s, _d, _caps| s.lens_modulation_on = !s.lens_modulation_on,
             reset: Some(field_reset!(lens_modulation_on)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| if s.lens_modulation_on { "On" } else { "Off" }.to_string(),
+                values: |_caps| vec!["Off".into(), "On".into()],
+                set: |s, _m, label, _caps| s.lens_modulation_on = label == "On",
+            }),
+            supported: None,
             class: RowClass::Capture,
             meta: None,
             elements: &["LensModulationOpt"],
@@ -2249,6 +2652,14 @@ fn all_rows() -> Vec<Row> {
             step: |s, _d, _caps| s.digital_teleconv_on = !s.digital_teleconv_on,
             reset: Some(field_reset!(digital_teleconv_on)),
             typed: None,
+            list: Some(Choices {
+                current: |s, _m, _caps| {
+                    if s.digital_teleconv_on { "On" } else { "Off" }.to_string()
+                },
+                values: |_caps| vec!["Off".into(), "On".into()],
+                set: |s, _m, label, _caps| s.digital_teleconv_on = label == "On",
+            }),
+            supported: None,
             class: RowClass::Capture,
             meta: None,
             elements: &["DigitalTeleConv"],
@@ -2259,36 +2670,30 @@ fn all_rows() -> Vec<Row> {
 /// Every pane row, all 29, in pane order. Caps never remove a row
 /// (MODES-PLAN.md section 2): value lists keep their caps filtering,
 /// the row list does not.
-fn rows_for(_caps: &Option<PropertyGroup>) -> Vec<Row> {
+fn rows_for() -> Vec<Row> {
     all_rows()
 }
 
 impl SettingsUi {
     pub fn new() -> Self {
-        let caps = None;
         Self {
-            rows: rows_for(&caps),
+            rows: rows_for(),
             selected: 0,
-            caps,
+            caps: None,
             prompt: None,
             row_filter: None,
-            sensors: Vec::new(),
-            cameras: Vec::new(),
         }
     }
 
     /// Apply the attached camera's capability group, or clear it.
     /// Value lists follow its variants; rows it refuses stay but go
-    /// dark in every mode (`row_is_editable`). The cursor is clamped
-    /// into the row list: main.rs indexes rows[selected] on every
-    /// key, so an index left past the end would panic.
+    /// dark in every mode (`row_is_editable`). An open prompt and
+    /// row filter are cancelled: their text and choices were
+    /// computed against the old group, and Enter would apply them
+    /// under the new one's rules (a Kelvin typed for a 10 K-grid
+    /// body would land on the new body's preset ladder).
     pub fn set_caps(&mut self, group: Option<PropertyGroup>) {
         self.caps = group;
-        self.rows = rows_for(&self.caps);
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        // The prompt edits a row by index; after a rebuild the index
-        // may point elsewhere, so an open prompt is cancelled. The
-        // choice filter edits one row the same way.
         self.prompt = None;
         self.row_filter = None;
     }
@@ -2333,10 +2738,16 @@ mod tests {
 
     fn storage_mode() -> Mode {
         Mode::Storage(EditPane {
-            snapshot: EntrySnapshot {
-                values: RawSettingsView::default(),
-                meta: RecipeMeta::default(),
-            },
+            submode: StorageSubmode::Free,
+            snapped: Vec::new(),
+            save: None,
+        })
+    }
+
+    fn storage_caps_mode() -> Mode {
+        Mode::Storage(EditPane {
+            submode: StorageSubmode::Caps,
+            snapped: Vec::new(),
             save: None,
         })
     }
@@ -2448,7 +2859,8 @@ mod tests {
     #[test]
     fn x_h1_keeps_all_rows_but_darkens_caps_refused() {
         // Caps never hide rows (MODES-PLAN.md section 2): X-H1's
-        // absent elements leave the row present, dark in every mode.
+        // absent elements leave the row present, dark in Camera and
+        // Storage's Caps submode.
         let mut ui = SettingsUi::new();
         ui.set_caps(x_h1_caps());
         let labels: Vec<&str> = ui.rows.iter().map(|r| r.label).collect();
@@ -2462,8 +2874,8 @@ mod tests {
             assert!(labels.contains(&present), "{present} must stay on X-H1");
         }
         assert_eq!(ui.rows.len(), 29);
-        // Caps-refused rows are dark in every mode, value rows bright
-        // where the mode allows edits.
+        // Caps-refused rows are dark in Camera and Storage's Caps
+        // submode, bright in the Free submode.
         for label in [
             "Clarity",
             "Smooth skin",
@@ -2473,12 +2885,16 @@ mod tests {
             "Teleconverter",
         ] {
             let r = row(&ui, label);
-            for mode in [camera_mode(), recipe_mode(), storage_mode()] {
+            for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
                 assert!(
                     !editable(&mode, r, true, &ui.caps),
                     "{label} must be dark in {mode:?}"
                 );
             }
+            assert!(
+                editable(&storage_mode(), r, true, &ui.caps),
+                "{label} edits in the Free submode"
+            );
         }
         let hl = row(&ui, "Highlight tone");
         assert!(editable(&camera_mode(), hl, true, &ui.caps));
@@ -2673,12 +3089,15 @@ mod tests {
             ui.set_caps(caps);
             let pe = row(&ui, "Portrait enhancer");
             assert!(ui.rows.iter().any(|r| r.label == "Portrait enhancer"));
-            for mode in [camera_mode(), recipe_mode(), storage_mode()] {
+            // Dark in Camera and Storage's Caps submode; the Free
+            // submode edits it like every other settings row.
+            for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
                 assert!(
                     !editable(&mode, pe, true, &ui.caps),
-                    "dark in every mode without the element"
+                    "dark in Camera and Storage caps without the element"
                 );
             }
+            assert!(editable(&storage_mode(), pe, true, &ui.caps));
         }
     }
 
@@ -2731,12 +3150,15 @@ mod tests {
 
         ui.set_caps(x_t3_caps());
         let mg = row(&ui, "Mono magenta-green");
-        for mode in [camera_mode(), recipe_mode(), storage_mode()] {
+        // Dark in Camera and Storage's Caps submode; the Free
+        // submode edits it like every other settings row.
+        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
             assert!(
                 !editable(&mode, mg, true, &ui.caps),
                 "BlackImageTone bodies have no magenta-green axis"
             );
         }
+        assert!(editable(&storage_mode(), mg, true, &ui.caps));
     }
 
     #[test]
@@ -2758,15 +3180,17 @@ mod tests {
         assert!(!s.digital_teleconv_on);
         assert_eq!((tc_row.render)(&s, &ui.caps), "Off");
 
-        // X-H1 lacks the element: the row stays, dark in every mode.
+        // X-H1 lacks the element: the row stays, dark in Camera and
+        // Storage's Caps submode; the Free submode edits it.
         ui.set_caps(x_h1_caps());
         let tc = row(&ui, "Teleconverter");
-        for mode in [camera_mode(), recipe_mode(), storage_mode()] {
+        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
             assert!(
                 !editable(&mode, tc, true, &ui.caps),
-                "dark in every mode without the element"
+                "dark in Camera and Storage caps without the element"
             );
         }
+        assert!(editable(&storage_mode(), tc, true, &ui.caps));
     }
 
     #[test]
@@ -3179,17 +3603,22 @@ mod tests {
                 "Output format is dark in Storage (connected={connected})"
             );
         }
-        // A caps-refused row is dark in every mode: X-H1 has no
-        // Clarity element.
+        // A caps-refused row is dark in Camera and Storage's Caps
+        // submode, but Free edits it: a paper recipe may state
+        // values no body offers. X-H1 has no Clarity element.
         let mut h1 = SettingsUi::new();
         h1.set_caps(x_h1_caps());
         let clarity = &h1.rows[idx(&h1, "Clarity")];
-        for mode in [camera_mode(), recipe_mode(), storage_mode()] {
+        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
             assert!(
                 !editable(&mode, clarity, true, &h1.caps),
                 "caps-refused row is dark in {mode:?}"
             );
         }
+        assert!(
+            editable(&storage_mode(), clarity, true, &h1.caps),
+            "the Free submode edits a caps-refused row"
+        );
     }
 
     /// Grain is two rows that merge into the single wire cell: the
@@ -3256,8 +3685,8 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycle_snapshots_on_edit_entry() {
-        let (mut app, _settings_ui) = app_with_test_db("cycle");
+    fn mode_cycle_keeps_the_store_and_resets_by_submode() {
+        let (mut app, mut ui) = app_with_test_db("cycle");
         // Editing before the cycle: the store carries the edit.
         app.base.highlight_tone = 20;
         app.cycle_mode();
@@ -3266,23 +3695,136 @@ mod tests {
         let Mode::Storage(pane) = &app.mode else {
             panic!("must be Storage");
         };
-        // The snapshot holds both stores at entry, including the
-        // earlier edits.
-        assert_eq!(pane.snapshot.values, app.base);
-        assert_eq!(pane.snapshot.values.highlight_tone, 20);
-        assert_eq!(pane.snapshot.meta, app.meta);
-        // An edit after entry: `R` resets both stores to the
-        // snapshot, not as-shot.
+        // Nothing is attached: Storage enters in Free.
+        assert_eq!(pane.submode, StorageSubmode::Free);
+        // The store keeps the earlier edit; nothing was copied away.
+        assert_eq!(app.base.highlight_tone, 20);
+        // An edit after entry: `R` in Free resets the store to the
+        // fixed defaults, not to the entry values.
         app.base.highlight_tone = 40;
-        app.meta.title = "tmp".into();
         app.reset_all();
         assert!(matches!(app.mode, Mode::Storage(_)), "stays in Storage");
-        assert_eq!(app.base.highlight_tone, 20);
-        assert_eq!(app.meta().title, "", "R restores the metadata too");
+        assert_eq!(app.base.highlight_tone, 0, "Free resets to defaults");
+        // Toggling into Caps changes the baseline to as-shot. The
+        // toggle needs a camera: attach one and enter Storage fresh
+        // (only a camera connected enters Caps directly).
+        ui.set_caps(x_h1_caps());
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        app.loaded_recipe = None;
+        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage: Caps
+        app.as_shot.highlight_tone = 30;
+        app.base.highlight_tone = 40;
+        app.reset_all();
+        assert_eq!(app.base.highlight_tone, 30, "Caps resets to as-shot");
         // Cycling back to Camera keeps the store untouched.
         app.cycle_mode();
         assert!(matches!(app.mode, Mode::Camera));
-        assert_eq!(app.base.highlight_tone, 20);
+        assert_eq!(app.base.highlight_tone, 30);
+    }
+
+    /// The entry submode: Caps only when a camera is attached and
+    /// nothing is loaded; a loaded recipe means Free even with a
+    /// camera attached, and nothing attached means Free too.
+    #[test]
+    fn storage_entry_submode_follows_camera_and_recipe() {
+        let (mut app, mut ui) = app_with_test_db("entry-submode");
+        seed_recipe(&app, "t:1", "One", "ACROS", &[]);
+        // Only a camera attached: Caps.
+        ui.set_caps(x_h1_caps());
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage
+        assert!(matches!(
+            app.mode,
+            Mode::Storage(EditPane {
+                submode: StorageSubmode::Caps,
+                ..
+            })
+        ));
+        // A camera attached and a recipe loaded: Free.
+        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(); // Camera -> Recipe
+        app.loaded_recipe = Some(1);
+        app.cycle_mode(); // Recipe -> Storage
+        assert!(matches!(
+            app.mode,
+            Mode::Storage(EditPane {
+                submode: StorageSubmode::Free,
+                ..
+            })
+        ));
+        // Nothing attached: Free with or without a load.
+        app.camera = CameraState::Disconnected;
+        ui.set_caps(None);
+        app.loaded_recipe = None;
+        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage
+        assert!(matches!(
+            app.mode,
+            Mode::Storage(EditPane {
+                submode: StorageSubmode::Free,
+                ..
+            })
+        ));
+    }
+
+    /// The Storage Free reset reloads the loaded recipe: Free is
+    /// the submode a load lands in, so resetting to the fixed
+    /// defaults would silently drop the recipe's columns (the WB
+    /// mode recipe token reads as Auto same as the default).
+    #[test]
+    fn storage_free_reset_reloads_the_loaded_recipe() {
+        let (mut app, mut ui) = app_with_test_db("free-reset-load");
+        seed_recipe(
+            &app,
+            "https://site/one",
+            "One",
+            "ACROS",
+            &[("white_balance", "'SHADE'")],
+        );
+        // A real load, so `loaded_recipe` names this row.
+        app.cycle_mode(); // Camera -> Recipe
+        assert!(app.open_recipe_search());
+        {
+            let search = app.recipe_search_mut().unwrap();
+            search.text.push_str("one");
+        }
+        let hits = app.db.as_ref().map(|d| d.search("one")).unwrap_or_default();
+        if let Some(search) = app.recipe_search_mut() {
+            search.apply_hits(hits);
+        }
+        app.load_highlighted_recipe();
+        let recipe_wb = app.displayed().white_balance;
+        assert_ne!(recipe_wb, WhiteBalance::Auto);
+        // A hand edit on the WB row; `r` in Free restores the
+        // recipe's value, not as-shot, not the defaults' Auto.
+        app.as_shot.white_balance = WhiteBalance::Auto;
+        app.base.white_balance = WhiteBalance::Underwater;
+        app.cycle_mode(); // Recipe -> Storage: Free (loaded)
+        ui.selected = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "White balance")
+            .unwrap();
+        app.step_row(&ui, 1);
+        assert_ne!(app.displayed().white_balance, recipe_wb);
+        app.reset_field(&ui);
+        assert_eq!(
+            app.displayed().white_balance,
+            recipe_wb,
+            "r reloads the recipe in Free"
+        );
+        // With nothing loaded, the Free reset keeps the defaults.
+        app.loaded_recipe = None;
+        app.reset_all();
+        assert_eq!(app.displayed().white_balance, WhiteBalance::AsShot);
     }
 
     #[test]
@@ -3319,8 +3861,7 @@ mod tests {
             "the recipe's film sim column wins"
         );
         assert!(app.recipe_search().is_none(), "a load closes the search");
-        // The loaded values stay in the store for the other panes;
-        // Storage's snapshot sees them as ordinary entry values.
+        // The loaded values stay in the store for the other panes.
         app.cycle_mode(); // Recipe -> Storage
         assert!(matches!(app.mode, Mode::Storage(_)));
         assert_eq!(app.base.highlight_tone, -10, "the load reached the store");
@@ -3337,19 +3878,13 @@ mod tests {
     }
 
     /// The metadata rows edit in Storage: the Title types free text
-    /// via `/`; Sensor and Camera step through the DB's choice
-    /// lists and take no free text.
+    /// via `/`; Sensor and Camera step through the caps camera
+    /// table's sensors and cameras and take no free text.
     #[test]
     fn metadata_rows_type_in_storage() {
         // The Title row types in Storage mode; the prompt prefills
         // empty.
         let (mut app, mut ui) = app_with_test_db("meta-typing");
-        // Two recipes state the sensors the Sensor row steps
-        // through.
-        seed_recipe(&app, "t:a", "Alpha", "ACROS", &[("sensor", "'X-TRANS V'")]);
-        seed_recipe(&app, "t:b", "Beta", "CC", &[("sensor", "'X-TRANS VI'")]);
-        ui.set_choice_lists(app.db.as_ref());
-        assert_eq!(ui.sensors, vec!["X-TRANS V", "X-TRANS VI"]);
         app.cycle_mode(); // Camera -> Recipe
         app.cycle_mode(); // Recipe -> Storage
         ui.selected = 0;
@@ -3361,13 +3896,13 @@ mod tests {
         app.apply_prompt(&mut ui).unwrap();
         assert_eq!(app.meta().title, "Sea Caves");
         assert!(ui.prompt.is_none());
-        // The Sensor row steps through the DB's sensor tokens; free
-        // text on it is refused (a choice list is not typed).
+        // The Sensor row steps through the caps sensor generations;
+        // free text on it is refused (a choice list is not typed).
         ui.selected = 1;
         assert!(!ui.open_prompt(&app.displayed(), &app.meta()));
         assert!(ui.prompt.is_none());
-        let first = ui.sensors[0].clone();
-        let second = ui.sensors[1].clone();
+        let first = caps::sensors()[0].clone();
+        let second = caps::sensors()[1].clone();
         app.step_row(&ui, 1);
         assert_eq!(app.meta().sensor, second, "empty steps to the next entry");
         app.step_row(&ui, -1);
@@ -3400,64 +3935,74 @@ mod tests {
     }
 
     /// The Sensor/Camera rows filter in Storage: `/` opens the list
-    /// overlay with every entry matching the empty query and the
-    /// highlight on the current value, typing narrows it, Enter
-    /// applies the highlight, Esc leaves the value untouched.
+    /// overlay (the caps camera table) with every entry matching
+    /// the empty query and the highlight on the current value,
+    /// typing narrows it, Enter applies the highlight, Esc leaves
+    /// the value untouched.
     #[test]
     fn row_filter_edits_sensor_and_camera() {
         let (mut app, mut ui) = app_with_test_db("choice-filter");
         seed_recipe(&app, "t:a", "Alpha", "ACROS", &[("sensor", "'X-TRANS V'")]);
         seed_recipe(&app, "t:b", "Beta", "CC", &[("sensor", "'X-TRANS VI'")]);
-        ui.set_choice_lists(app.db.as_ref());
         app.cycle_mode(); // Camera -> Recipe
         app.cycle_mode(); // Recipe -> Storage
                           // The empty sensor takes the first entry at open (not-on-list
                           // starts at index 0, the same rule as stepping).
         ui.selected = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
-        assert!(ui.open_row_filter(&app.meta()));
+        assert!(app.open_row_filter(&mut ui));
         {
             let filter = ui.row_filter.as_ref().unwrap();
-            assert_eq!(filter.matches.len(), ui.sensors.len());
-            assert_eq!(filter.highlighted(), Some("X-TRANS V"));
+            assert_eq!(filter.matches.len(), caps::sensors().len());
+            assert_eq!(filter.highlighted(), Some(caps::sensors()[0].as_str()));
         }
         // Narrowing to a query only one entry matches; the cursor
         // restarts at the best match.
-        for c in "vi".chars() {
+        for c in "ii".chars() {
             ui.row_filter.as_mut().unwrap().push(c);
         }
+        let expected = caps::sensors()
+            .iter()
+            .find(|s| s.contains("II"))
+            .cloned()
+            .unwrap();
         {
             let filter = ui.row_filter.as_ref().unwrap();
-            assert_eq!(filter.matches.len(), 1);
-            assert_eq!(filter.highlighted(), Some("X-TRANS VI"));
+            assert_eq!(filter.matches.len(), 1, "one sensor matches 'ii'");
+            assert_eq!(filter.highlighted(), Some(expected.as_str()));
         }
-        assert!(ui.apply_row_filter(&mut app.meta));
-        assert_eq!(app.meta().sensor, "X-TRANS VI");
+        assert!(app.apply_row_filter(&mut ui));
+        assert_eq!(app.meta().sensor, expected);
         assert!(ui.row_filter.is_none());
         // Esc keeps the current value: open, close, nothing changed.
         ui.selected = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
-        assert!(ui.open_row_filter(&app.meta()));
+        assert!(app.open_row_filter(&mut ui));
         ui.row_filter = None;
-        assert_eq!(app.meta().sensor, "X-TRANS VI");
+        assert_eq!(app.meta().sensor, expected);
         // A non-choice row (Title) opens no filter.
         ui.selected = ui.rows.iter().position(|r| r.label == "Title").unwrap();
-        assert!(!ui.open_row_filter(&app.meta()));
-        // With no DB lists the filter refuses to open: a row with no
-        // list takes no filter, like a number row takes no stepping.
-        let mut dead_ui = SettingsUi::new();
-        dead_ui.selected = 1;
-        assert!(!dead_ui.open_row_filter(&app.meta()));
+        assert!(!app.open_row_filter(&mut ui));
+        // The Camera row's filter applies the 1:1 sensor with the
+        // picked camera.
+        ui.selected = ui.rows.iter().position(|r| r.label == "Camera").unwrap();
+        assert!(app.open_row_filter(&mut ui));
+        for c in "t5".chars() {
+            ui.row_filter.as_mut().unwrap().push(c);
+        }
+        assert!(app.apply_row_filter(&mut ui));
+        assert_eq!(app.meta().camera, "X-T5");
+        assert_eq!(app.meta().sensor, "X-TRANS V");
     }
 
     #[test]
-    fn save_flow_titles_confirms_and_overwrites() {
+    fn save_flow_titles_and_inserts() {
         let (mut app, _settings_ui) = app_with_test_db("save");
         app.cycle_mode(); // Camera -> Recipe
         app.cycle_mode(); // Recipe -> Storage
-                          // An edit after entry: the store moves off the snapshot, so
-                          // the save states the diff.
+                          // An edit after entry: the store moves off the as-shot base,
+                          // so the save states the diff.
         app.base.highlight_tone = 25;
         assert_eq!(app.displayed().highlight_tone, 25);
-        // Ctrl+S with empty metadata opens the title prompt.
+        // Ctrl+S opens the title prompt.
         assert!(app.start_save());
         assert!(matches!(app.save_flow(), Some(SaveFlow::Title(_))));
         for c in "My Edit".chars() {
@@ -3467,28 +4012,36 @@ mod tests {
         let saved = app.save_title_submit().unwrap();
         assert_eq!(saved, Some("My Edit".to_string()));
         assert!(app.save_flow().is_none());
-        // The row saved the store's values against the Storage entry
-        // snapshot.
-        let db = app.db.as_ref().unwrap();
-        let id = db.existing_for_url(&url_for_title("My Edit")).unwrap();
-        let loaded = db.load(id).unwrap();
-        assert_eq!(loaded.meta.title, "My Edit");
-        assert_eq!(
-            loaded
+        // The row saved the store's values diffed against as-shot.
+        // Editing that follows the insert re-reads the row through
+        // a short-lived borrow: the save flow needs `&mut app`.
+        fn read_row(app: &App, title: &str) -> RawSettingsView {
+            let db = app.db.as_ref().unwrap();
+            let id = db.existing_for_url(&url_for_title(title)).unwrap();
+            db.load(id)
+                .unwrap()
                 .values_over(&RawSettingsView::default())
-                .highlight_tone,
-            25
-        );
-        // Saving the same title again runs into the confirmation.
-        app.meta.title = "My Edit".into();
+        }
+        assert_eq!(read_row(&app, "My Edit").highlight_tone, 25);
+        // Saving the same title again never overwrites: the url is
+        // unique, so the insert fails.
         assert!(app.start_save());
-        assert!(matches!(app.save_flow(), Some(SaveFlow::Confirm { .. })));
-        // `n` cancels; `e` reopens the title prompt.
-        let _ = app.save_confirm(SaveAnswer::No);
+        for c in "My Edit".chars() {
+            app.save_title_push(c);
+        }
+        let _ = app.save_title_submit().unwrap_err();
         assert!(app.save_flow().is_none());
+        // A different title saves fine.
         assert!(app.start_save());
-        let _ = app.save_confirm(SaveAnswer::EditTitle);
-        assert!(matches!(app.save_flow(), Some(SaveFlow::Title(t)) if t == "My Edit"));
+        for c in "Second Name".chars() {
+            app.save_title_push(c);
+        }
+        assert_eq!(
+            app.save_title_submit().unwrap(),
+            Some("Second Name".to_string())
+        );
+        // The first row is untouched by the second save.
+        assert_eq!(read_row(&app, "My Edit").highlight_tone, 25);
         // Ctrl+S outside Storage mode is refused.
         app.cancel_save();
         app.cycle_mode(); // Storage -> Camera
@@ -3532,8 +4085,8 @@ mod tests {
         // Storage mode edits every row's class and recipe search is
         // a DB read; neither needs a camera. With no camera attached
         // (caps None, camera Disconnected) the rows still accept step
-        // and Enter in those modes, and `r`/`R` reset against the
-        // entry snapshot.
+        // and Enter in those modes, and `r`/`R` reset to the Free
+        // baseline, the fixed defaults.
         let (mut app, mut settings_ui) = app_with_test_db("detached");
         assert!(!app.camera.is_connected());
 
@@ -3569,17 +4122,264 @@ mod tests {
             "tone rows step detached in Storage"
         );
 
-        // The snapshot was taken at entry; R restores it.
+        // Editing that entry: R in Free restores the defaults.
         app.reset_all();
         assert_eq!(
             app.displayed().highlight_tone,
             0,
-            "R resets to the entry snapshot"
+            "R resets to the Free baseline, the defaults"
         );
 
         // Search opens and runs detached, a pure DB read.
         app.cycle_mode(); // Storage -> Camera
         app.cycle_mode(); // Camera -> Recipe
         assert!(app.open_recipe_search(), "search needs no camera");
+    }
+
+    /// `/` on a list-backed value row opens the filter over the
+    /// row's list, scoped by the mode: the caps-filtered values in
+    /// Camera, the full enum in Storage. Enter writes the choice
+    /// into the store with the step closures' pair rules.
+    #[test]
+    fn row_filter_scopes_by_mode_and_applies() {
+        let (mut app, mut ui) = app_with_test_db("value-filter");
+        // Camera mode, X-H1 attached: the film list is the caps
+        // subset.
+        ui.set_caps(x_h1_caps());
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        let film = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "Film simulation")
+            .unwrap();
+        ui.selected = film;
+        assert!(app.open_row_filter(&mut ui));
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            let labels: Vec<&str> = filter.choices.iter().map(|s| s.as_str()).collect();
+            assert_eq!(labels.len(), 16, "Std2 films on the X-H1");
+            assert!(!labels.contains(&"Reala"), "Std6 film never offered");
+        }
+        ui.row_filter = None;
+
+        // Storage mode enters Caps (only a camera attached): the
+        // film list stays the caps subset.
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage
+        assert!(app.open_row_filter(&mut ui));
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            assert_eq!(filter.choices.len(), 16, "Caps keeps the caps subset");
+        }
+        ui.row_filter = None;
+        // `f` flips to Free: the full list, and Enter applies the
+        // choice.
+        app.toggle_storage_submode(&ui);
+        assert!(app.open_row_filter(&mut ui));
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            assert_eq!(filter.choices.len(), 20, "the full enum in Free");
+        }
+        for c in "reala".chars() {
+            ui.row_filter.as_mut().unwrap().push(c);
+        }
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            assert_eq!(filter.highlighted(), Some("Reala"));
+        }
+        assert!(app.apply_row_filter(&mut ui));
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::RealaAce);
+        assert!(ui.row_filter.is_none());
+
+        // The WB row's As Shot pseudo-entry restores the source.
+        let wb = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "White balance")
+            .unwrap();
+        ui.selected = wb;
+        app.base.wb_source = WhiteBalanceSource::CameraMode;
+        app.base.white_balance = WhiteBalance::Auto;
+        assert!(app.open_row_filter(&mut ui));
+        for c in "as shot".chars() {
+            ui.row_filter.as_mut().unwrap().push(c);
+        }
+        assert!(app.apply_row_filter(&mut ui));
+        assert_eq!(app.displayed().wb_source, WhiteBalanceSource::AsShot);
+    }
+
+    /// Dark rows take no filter, and rows without a list fall
+    /// through to the typed prompt: `/` warns only on rows that
+    /// take neither.
+    #[test]
+    fn row_filter_refuses_dark_and_listless_rows() {
+        let (mut app, mut ui) = app_with_test_db("filter-refusals");
+        ui.set_caps(x_h1_caps());
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        // Clarity is caps-refused on the X-H1: dark in every mode.
+        let clarity = ui.rows.iter().position(|r| r.label == "Clarity").unwrap();
+        ui.selected = clarity;
+        assert!(!app.open_row_filter(&mut ui));
+        assert!(ui.row_filter.is_none());
+        // A number row in Camera mode: no list, so no filter; its
+        // typed prompt takes the key instead.
+        let kelvin = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "Color temperature")
+            .unwrap();
+        ui.selected = kelvin;
+        assert!(!app.open_row_filter(&mut ui));
+        assert!(ui.open_prompt(&app.displayed(), &app.meta()));
+        ui.prompt = None;
+        // The metadata rows are dark in Camera: no filter there.
+        let sensor = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
+        ui.selected = sensor;
+        assert!(!app.open_row_filter(&mut ui));
+        // In Storage the same row filters over the caps sensor list.
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage
+        ui.selected = sensor;
+        assert!(app.open_row_filter(&mut ui));
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            assert!(filter.choices.contains(&"X-TRANS III".to_string()));
+        }
+    }
+
+    /// Free -> Caps snaps (does not refuse) every row whose value the
+    /// body does not offer back to the as-shot value and marks it
+    /// with `*` until it is edited; Caps -> Free keeps the values.
+    #[test]
+    fn storage_toggle_snaps_unsupported_values() {
+        let (mut app, mut ui) = app_with_test_db("snap");
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        ui.set_caps(x_h1_caps());
+        app.base.film_simulation = FilmSimulation::RealaAce; // Std6
+        app.base.highlight_tone = 20; // the X-H1 takes it
+        app.as_shot.film_simulation = FilmSimulation::Provia;
+        app.as_shot.highlight_tone = 0;
+        // Only a camera attached: Storage enters Caps.
+        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(); // Recipe -> Storage
+        assert!(matches!(app.mode, Mode::Storage(_)));
+        let Mode::Storage(pane) = &app.mode else {
+            unreachable!()
+        };
+        assert_eq!(pane.submode, StorageSubmode::Caps);
+        // Push the store off-grid and toggle Caps -> Free -> Caps:
+        // the snap restores as-shot where the body refuses.
+        app.base.film_simulation = FilmSimulation::RealaAce;
+        app.toggle_storage_submode(&ui); // Caps -> Free: values stay
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::RealaAce);
+        assert!(!app.row_is_snapped("Film simulation"));
+        app.toggle_storage_submode(&ui); // Free -> Caps: the snap
+        assert_eq!(
+            app.displayed().film_simulation,
+            FilmSimulation::Provia,
+            "Std6 Reala snaps to the as-shot film"
+        );
+        assert!(app.row_is_snapped("Film simulation"));
+        assert_eq!(app.displayed().highlight_tone, 20, "an offered value stays");
+        assert!(!app.row_is_snapped("Highlight tone"));
+        // The as-shot Kelvin 0 for a WBShift-style manual value: an
+        // off-grid Kelvin snaps too.
+        app.base.color_temperature = 5555; // between the X-H1 grid points
+        app.as_shot.color_temperature = 5600;
+        app.toggle_storage_submode(&ui); // Caps -> Free
+        app.toggle_storage_submode(&ui); // Free -> Caps
+        assert_eq!(app.displayed().color_temperature, 5600);
+        assert!(app.row_is_snapped("Color temperature"));
+        // A step clears the row's mark.
+        let kelvin = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "Color temperature")
+            .unwrap();
+        ui.selected = kelvin;
+        app.step_row(&ui, 1);
+        assert_ne!(app.displayed().color_temperature, 5600);
+        assert!(!app.row_is_snapped("Color temperature"));
+        // `R` clears every mark with the reset.
+        app.reset_all();
+        assert!(!app.row_is_snapped("Film simulation"));
+    }
+
+    /// Recipe mode's reset, at the DB the app actually ships with:
+    /// row urls are the scraped sources (https://...), titles are
+    /// not unique, so the reset goes through the id the load
+    /// itself read, `App::loaded_recipe`. Seeding with a
+    /// source-style url reproduces the original bug: the reset
+    /// looked up a derived `rawst:` url no row carries.
+    #[test]
+    fn recipe_mode_resets_the_overlay() {
+        let (mut app, mut ui) = app_with_test_db("recipe-reset-ext");
+        // A source-style url, as the real DB's rows carry.
+        seed_recipe(
+            &app,
+            "https://kevinmullinsphotography.co.uk/hp4",
+            "HP4 Monochrome",
+            "ACROS +R",
+            &[("highlight_tone", "-10")],
+        );
+        app.as_shot = RawSettingsView {
+            highlight_tone: 10,
+            film_simulation: FilmSimulation::Provia,
+            ..Default::default()
+        };
+        app.base = app.as_shot;
+        app.cycle_mode(); // Camera -> Recipe
+        assert!(app.open_recipe_search());
+        {
+            let search = app.recipe_search_mut().unwrap();
+            search.text.push_str("hp4");
+        }
+        let hits = app.db.as_ref().map(|d| d.search("hp4")).unwrap_or_default();
+        if let Some(search) = app.recipe_search_mut() {
+            search.apply_hits(hits);
+        }
+        app.load_highlighted_recipe();
+        assert_eq!(app.displayed().highlight_tone, -10);
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::AcrosR);
+        assert_eq!(app.meta().title, "HP4 Monochrome");
+
+        // A hand edit on the row; `r` reloads the recipe, restoring
+        // the DB row's overlay over the as-shot base, not as-shot.
+        let hl = ui
+            .rows
+            .iter()
+            .position(|r| r.label == "Highlight tone")
+            .unwrap();
+        ui.selected = hl;
+        app.base.highlight_tone = 30;
+        app.reset_field(&ui);
+        assert_eq!(app.displayed().highlight_tone, -10, "r reloads the recipe");
+        assert_eq!(app.meta().title, "HP4 Monochrome");
+
+        // A retitle is a hand edit like any other: `R` undoes it too,
+        // restoring the loaded recipe's own metadata.
+        app.meta.title = "tmp".into();
+        app.reset_all();
+        assert_eq!(app.displayed().highlight_tone, -10, "R reloads the recipe");
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::AcrosR);
+        assert_eq!(app.meta().title, "HP4 Monochrome");
+
+        // With nothing loaded the reset restores as-shot and clears
+        // the metadata.
+        app.loaded_recipe = None;
+        app.reset_all();
+        assert_eq!(
+            app.displayed().highlight_tone,
+            10,
+            "nothing loaded: as-shot"
+        );
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::Provia);
+        assert_eq!(app.meta().title, "", "R clears the metadata too");
     }
 }

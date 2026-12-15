@@ -125,32 +125,6 @@ impl RecipeDb {
         Self::open(&db_path()?).ok()
     }
 
-    /// The distinct sensor tokens in the DB, sorted: the Sensor row's
-    /// choice list. Empty when no row states one.
-    pub fn sensors(&self) -> Vec<String> {
-        self.conn
-            .prepare("SELECT DISTINCT sensor FROM settings WHERE sensor != '' ORDER BY sensor")
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default()
-    }
-
-    /// The distinct camera models in the DB, sorted: the Camera row's
-    /// choice list. Empty when no row states one.
-    pub fn cameras(&self) -> Vec<String> {
-        self.conn
-            .prepare(
-                "SELECT DISTINCT camera FROM settings WHERE camera IS NOT NULL ORDER BY camera",
-            )
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default()
-    }
-
     /// Case-insensitive full-text search over title, camera, sensor,
     /// film simulation, and white balance, best match first. An empty
     /// query returns nothing: the prompt starts with no matches until
@@ -239,8 +213,9 @@ impl RecipeDb {
         .ok()
     }
 
-    /// The id of the existing recipe row with this url, if any: the
-    /// save flow asks before overwriting it.
+    /// The id of the recipe row with this url, if any. Used by the
+    /// tests to check what a save produced.
+    #[cfg(test)]
     pub fn existing_for_url(&self, url: &str) -> Option<i64> {
         self.conn
             .query_row(
@@ -251,11 +226,13 @@ impl RecipeDb {
             .ok()
     }
 
-    /// Insert the recipe row, or replace the one with the same url.
+    /// Insert the recipe as a new row. The url is unique in the
+    /// schema, so a save with a title that already exists fails.
     /// The typed view encodes back into the schema's canonical column
-    /// tokens. A field equal to `base` (the activation snapshot the
-    /// edits began from) is stored NULL: the recipe states only what
-    /// the user changed, which is what the sparse overlay loads back.
+    /// tokens. A field equal to `base` is stored NULL: the recipe
+    /// states only what differs from the base (the file's as-shot
+    /// values, or the fixed defaults with no picture), which is
+    /// what the sparse overlay loads back.
     pub fn save(
         &self,
         meta: &RecipeMeta,
@@ -298,10 +275,16 @@ impl RecipeDb {
                     s.portrait_enhancer,
                 ],
             )
-            .map_err(|e| e.to_string())?;
-        // The conflict clause runs an UPDATE, so the settings_au trigger
-        // keeps the FTS index in step; a fresh insert is indexed by
-        // settings_ai. No index write is due here either way.
+            .map_err(|e| {
+                if e.to_string().to_lowercase().contains("unique") {
+                    "a recipe with this title already exists".to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
+        // The settings_ai trigger indexes a fresh insert. A same-url
+        // insert fails on the schema's UNIQUE constraint before
+        // reaching here, so no update path exists to keep in step.
         Ok(())
     }
 
@@ -325,8 +308,9 @@ const ROW_QUERY: &str = "SELECT url, variant_index, title, camera, sensor, \
        smooth_skin, digital_teleconv_on, portrait_enhancer \
        FROM settings WHERE id = ?1";
 
-/// The save insert with its conflict-update clause: seed rawst, url
-/// rawst:<slug>, variant 0.
+/// The save insert: seed rawst, url rawst:<slug>, variant 0. The
+/// url is unique in the schema, so a second save with the same
+/// title fails; saving never overwrites an existing recipe.
 const SAVE_SQL: &str = "INSERT INTO settings (url, variant_index, seed, title, camera, sensor, \
        exposure_compensation, dynamic_range, d_range_priority, \
        film_simulation, grain_effect, grain_size, \
@@ -337,30 +321,7 @@ const SAVE_SQL: &str = "INSERT INTO settings (url, variant_index, seed, title, c
        monochromatic_color_mg, lens_modulation_on, color_space, \
        smooth_skin, digital_teleconv_on, portrait_enhancer) \
        VALUES (?1,0,'rawst',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,\
-       ?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29) \
-       ON CONFLICT(url, variant_index) DO UPDATE SET \
-       seed='rawst', title=excluded.title, camera=excluded.camera, \
-       sensor=excluded.sensor, \
-       exposure_compensation=excluded.exposure_compensation, \
-       dynamic_range=excluded.dynamic_range, \
-       d_range_priority=excluded.d_range_priority, \
-       film_simulation=excluded.film_simulation, \
-       grain_effect=excluded.grain_effect, grain_size=excluded.grain_size, \
-       color_chrome_effect=excluded.color_chrome_effect, \
-       color_chrome_fx_blue=excluded.color_chrome_fx_blue, \
-       white_balance=excluded.white_balance, \
-       color_temperature_k=excluded.color_temperature_k, \
-       wb_shift_red=excluded.wb_shift_red, wb_shift_blue=excluded.wb_shift_blue, \
-       highlight_tone=excluded.highlight_tone, \
-       shadow_tone=excluded.shadow_tone, color=excluded.color, \
-       sharpness=excluded.sharpness, noise_reduction=excluded.noise_reduction, \
-       clarity=excluded.clarity, \
-       monochromatic_color_wc=excluded.monochromatic_color_wc, \
-       monochromatic_color_mg=excluded.monochromatic_color_mg, \
-       lens_modulation_on=excluded.lens_modulation_on, \
-       color_space=excluded.color_space, smooth_skin=excluded.smooth_skin, \
-       digital_teleconv_on=excluded.digital_teleconv_on, \
-       portrait_enhancer=excluded.portrait_enhancer";
+       ?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)";
 
 /// The recipe's settings columns before decoding; every column is
 /// Option so NULL stays empty. NULL columns leave any base untouched;
@@ -1039,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn same_url_save_replaces_the_row() {
+    fn same_url_save_fails() {
         let db = test_db("replace");
         let meta = RecipeMeta {
             title: "Same Name".into(),
@@ -1051,18 +1012,21 @@ mod tests {
         };
         let base = RawSettingsView::default();
         db.save(&meta, &one, &base).unwrap();
+        // The schema's url is unique: the second save with the same
+        // title fails; saving never overwrites.
         let two = RawSettingsView {
             film_simulation: FilmSimulation::Astia,
             ..Default::default()
         };
-        db.save(&meta, &two, &base).unwrap();
+        let _ = db.save(&meta, &two, &base).unwrap_err();
+        // The first row keeps its values.
         let id = db.existing_for_url(&url_for_title("Same Name")).unwrap();
         let loaded = db.load(id).unwrap();
         assert_eq!(
             loaded
                 .values_over(&RawSettingsView::default())
                 .film_simulation,
-            FilmSimulation::Astia
+            FilmSimulation::Velvia
         );
     }
 

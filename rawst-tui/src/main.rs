@@ -18,7 +18,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-use app::{App, CameraState, Focus, Mode, SaveAnswer, SettingsUi, WorkerCommand, WorkerEvent};
+use app::{App, CameraState, Focus, Mode, SettingsUi, WorkerCommand, WorkerEvent};
 
 /// PageUp/PageDown step size in the recipe search list.
 const PAGE: i32 = 10;
@@ -61,8 +61,6 @@ fn main() -> io::Result<()> {
     });
     let mut app = App::new(start, preview_pane);
     let mut settings_ui = SettingsUi::new();
-    // The DB's own values are the Sensor/Camera rows' choice lists.
-    settings_ui.set_choice_lists(app.db.as_ref());
     let res = run(
         &mut terminal,
         &mut app,
@@ -270,11 +268,9 @@ fn handle_key(
         return;
     }
 
-    // While the save flow is open, every key feeds it: characters and
-    // Backspace edit the title, Enter submits, y/n answer the
-    // confirmation, Esc cancels.
+    // While the save flow is open, every key feeds it: characters
+    // and Backspace edit the title, Enter submits, Esc cancels.
     if app.save_flow().is_some() {
-        let at_confirm = matches!(app.save_flow(), Some(app::SaveFlow::Confirm { .. }));
         match key.code {
             KeyCode::Enter => match app.save_title_submit() {
                 Ok(Some(title)) => {
@@ -285,19 +281,6 @@ fn handle_key(
             },
             KeyCode::Esc => app.cancel_save(),
             KeyCode::Backspace => app.save_title_backspace(),
-            KeyCode::Char('y' | 'Y') if at_confirm => match app.save_confirm(SaveAnswer::Yes) {
-                Ok(Some(title)) => {
-                    app.warning = Some((format!("saved recipe {title:?}"), Instant::now()));
-                }
-                Ok(None) => {}
-                Err(reason) => app.warning = Some((reason, Instant::now())),
-            },
-            KeyCode::Char('n' | 'N') if at_confirm => {
-                let _ = app.save_confirm(SaveAnswer::No);
-            }
-            KeyCode::Char('e' | 'E') if at_confirm => {
-                let _ = app.save_confirm(SaveAnswer::EditTitle);
-            }
             // Ctrl+C stays the force-quit at any moment.
             KeyCode::Char('c' | 'C') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
                 app.quit = true;
@@ -308,15 +291,15 @@ fn handle_key(
         return;
     }
 
-    // While the row filter is open (Storage mode, `/` on the
-    // Sensor/Camera rows), every key feeds it: characters and
-    // Backspace edit the query, Up/Down and the page keys move the
-    // highlight (wrapping), Enter applies it, Esc closes leaving
-    // the value untouched.
+    // While the row filter is open (`/` on a list row: the
+    // Sensor/Camera lists, or a value list scoped by the mode), every
+    // key feeds it: characters and Backspace edit the query, Up/Down
+    // and the page keys move the highlight (wrapping), Enter applies
+    // it, Esc closes leaving the value untouched.
     if settings_ui.row_filter.is_some() {
         match key.code {
             KeyCode::Enter => {
-                settings_ui.apply_row_filter(&mut app.meta);
+                app.apply_row_filter(settings_ui);
             }
             KeyCode::Esc => settings_ui.row_filter = None,
             KeyCode::Backspace => {
@@ -480,7 +463,12 @@ fn camera_key(
                 ));
             }
             Focus::Settings => {
-                if !settings_ui.open_prompt(&app.displayed(), &app.meta()) {
+                // The same open as Storage's: list rows filter over
+                // their caps-scoped vocabulary, other rows take the
+                // typed prompt.
+                if !app.open_row_filter(settings_ui)
+                    && !settings_ui.open_prompt(&app.displayed(), &app.meta())
+                {
                     app.warning = Some(("no typed value for this row".to_string(), Instant::now()));
                 }
             }
@@ -508,8 +496,10 @@ fn camera_key(
 }
 
 /// Recipe mode's keys: `/` searches the DB (typing and navigation
-/// are the dedicated block above), `m` cycles. No row edits here:
-/// the pane picks a recipe; stepping is a dark-row no-op.
+/// are the dedicated block above), `m` cycles, `r`/`R` reset a
+/// row's hand edits by reloading the recipe the metadata names
+/// (`reset_base`). No row edits here: the pane picks a recipe;
+/// stepping is a dark-row no-op.
 fn recipe_key(
     app: &mut App,
     settings_ui: &mut SettingsUi,
@@ -518,6 +508,8 @@ fn recipe_key(
 ) {
     match key.code {
         KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(),
+        KeyCode::Char('r') => app.reset_field(settings_ui),
+        KeyCode::Char('R') => app.reset_all(),
         KeyCode::Char('/') => match app.focus {
             Focus::Settings => {
                 if !app.open_recipe_search() {
@@ -537,9 +529,10 @@ fn recipe_key(
     }
 }
 
-/// Storage mode's keys: Ctrl+S saves to the DB, `r`/`R` reset to
-/// the entry snapshot, stepping edits everything but the output
-/// knob, `m` cycles back to Camera.
+/// Storage mode's keys: Ctrl+S saves to the DB, `f` toggles the
+/// Free/Caps submode, `r`/`R` reset to the mode's baseline,
+/// stepping edits everything but the output knob, `m` cycles back
+/// to Camera.
 fn storage_key(
     app: &mut App,
     settings_ui: &mut SettingsUi,
@@ -548,6 +541,7 @@ fn storage_key(
 ) {
     match key.code {
         KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(),
+        KeyCode::Char('f') | KeyCode::Char('F') => app.toggle_storage_submode(settings_ui),
         KeyCode::Char('s' | 'S') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
             if !app.start_save() {
                 app.warning = Some((
@@ -560,9 +554,10 @@ fn storage_key(
         KeyCode::Char('R') => app.reset_all(),
         KeyCode::Char('/') => match app.focus {
             Focus::Settings => {
-                // Choice-list rows (Sensor/Camera) take the list
-                // filter; every other row takes the typed prompt.
-                if !settings_ui.open_row_filter(&app.meta())
+                // List rows (Sensor/Camera and the caps value lists
+                // scoped by the mode) take the filter; every other
+                // row takes the typed prompt.
+                if !app.open_row_filter(settings_ui)
                     && !settings_ui.open_prompt(&app.displayed(), &app.meta())
                 {
                     app.warning = Some(("no typed value for this row".to_string(), Instant::now()));
@@ -592,8 +587,9 @@ fn storage_key(
 }
 
 /// Fire a preview for the highlighted RAF with the active mode's
-/// values, if the camera is free. The values carry the mode's
-/// snapshot (recipe overlay or edit) with caps-off rows skipped.
+/// values, if the camera is free. The values carry whatever the one
+/// store holds (recipe overlay or hand edits) with caps-off rows
+/// skipped.
 fn auto_preview(app: &mut App, settings_ui: &mut SettingsUi, cmd_tx: &mpsc::Sender<WorkerCommand>) {
     let values = app.send_values(settings_ui);
     if let Some(path) = app.request_preview() {

@@ -28,7 +28,7 @@ pub enum Element {
 
 /// One property group: the row-set of one camera configuration, as the
 /// group's elements declare them.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct PropertyGroup {
     elements: Vec<(String, Element)>,
 }
@@ -49,6 +49,98 @@ impl PropertyGroup {
             _ => None,
         }
     }
+}
+
+/// Every body the capability table covers, with its DB spelling and
+/// its sensor generation: a camera and its sensor are one pair, so
+/// picking a camera states the sensor too. The spellings follow the
+/// recipe DB's own normalization (PROGRESS.txt): "GFX 50S" keeps its
+/// space while "GFX100S" does not. X-Pro2 is listed by its physical
+/// sensor (X-TRANS III).
+const CAMERA_SENSORS: &[(&str, &str, &str)] = &[
+    // (caps device base name, DB spelling, sensor generation)
+    ("X-H1", "X-H1", "X-TRANS III"),
+    ("X-T3", "X-T3", "X-TRANS IV"),
+    ("X-T2", "X-T2", "X-TRANS III"),
+    ("X-Pro2", "X-Pro2", "X-TRANS III"),
+    ("X100F", "X100F", "X-TRANS III"),
+    ("GFX50S", "GFX 50S", "GFX"),
+    ("GFX50R", "GFX 50R", "GFX"),
+    ("X-T30", "X-T30", "X-TRANS IV"),
+    ("X-T20", "X-T20", "X-TRANS III"),
+    ("X-E3", "X-E3", "X-TRANS III"),
+    ("GFX100", "GFX100", "GFX"),
+    ("X-Pro3", "X-Pro3", "X-TRANS IV"),
+    ("X100V", "X100V", "X-TRANS IV"),
+    ("X-T4", "X-T4", "X-TRANS IV"),
+    ("X-S10", "X-S10", "X-TRANS IV"),
+    ("X-E4", "X-E4", "X-TRANS IV"),
+    ("X-T30II", "X-T30 II", "X-TRANS IV"),
+    ("X-H2S", "X-H2S", "X-TRANS V"),
+    ("X-H2", "X-H2", "X-TRANS V"),
+    ("X-T5", "X-T5", "X-TRANS V"),
+    ("X-S20", "X-S20", "X-TRANS V"),
+    ("GFX100S", "GFX100S", "GFX"),
+    ("GFX50SII", "GFX 50S II", "GFX"),
+    ("GFX100II", "GFX100II", "GFX"),
+    ("GFX100SII", "GFX100SII", "GFX"),
+    ("GFX100RF", "GFX100RF", "GFX"),
+    ("X-T50", "X-T50", "X-TRANS V"),
+    ("X100VI", "X100VI", "X-TRANS V"),
+    ("X-M5", "X-M5", "X-TRANS V"),
+    ("X-E5", "X-E5", "X-TRANS V"),
+    ("X-T30III", "X-T30 III", "X-TRANS V"),
+];
+
+/// The camera models the capability table covers: the Compatibility
+/// block's device names with the firmware suffix stripped and the
+/// spelling the recipe DB uses, deduplicated and sorted. This is the
+/// Camera metadata row's choice list.
+pub fn cameras() -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    for line in CAPS_XML.lines() {
+        let Some(base) = line
+            .split("Device=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .and_then(|device| device.rsplit_once('_').map(|(b, _)| b))
+        else {
+            continue;
+        };
+        let display = CAMERA_SENSORS
+            .iter()
+            .find(|(d, _, _)| *d == base)
+            .map(|(_, m, _)| *m)
+            .unwrap_or(base);
+        if !models.iter().any(|m| m == display) {
+            models.push(display.to_string());
+        }
+    }
+    models.sort();
+    models
+}
+
+/// The sensor generations of the capability table's cameras, sorted:
+/// the Sensor metadata row's choice list, spelled as the recipe DB
+/// stores them.
+pub fn sensors() -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for (_, _, sensor) in CAMERA_SENSORS {
+        if !list.iter().any(|s| s == sensor) {
+            list.push(sensor.to_string());
+        }
+    }
+    list.sort();
+    list
+}
+
+/// The sensor generation of one camera from the table's list, by its
+/// DB spelling. None for a name the table does not carry.
+pub fn sensor_of(model: &str) -> Option<&'static str> {
+    CAMERA_SENSORS
+        .iter()
+        .find(|(_, m, _)| *m == model)
+        .map(|(_, _, s)| *s)
 }
 
 /// Resolve a tether condition code to its property group. None means
