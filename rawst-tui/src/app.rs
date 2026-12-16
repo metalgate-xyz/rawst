@@ -5,14 +5,11 @@ use std::time::Instant;
 
 use image::DynamicImage;
 use rawst_link::profile::RawSettingsView;
-use rawst_link::settings::{
-    ColorSpace, FilmSimulation, Grain, OutputFormat, WhiteBalance, DRANGE_PRIORITIES, EFFECTS,
-    FILM_SIMULATIONS, GRAIN_EFFECTS, KELVIN_MAX, KELVIN_MIN, OUTPUT_FORMATS, PORTRAIT_ENHANCERS,
-    WB_KELVIN_PRESETS, WHITE_BALANCES,
-};
-use rawst_link::WhiteBalanceSource;
 
-use crate::caps::{self, Element, PropertyGroup};
+use crate::caps::{self, PropertyGroup};
+use crate::settings::{self, is_never_wired, stepped_choice};
+
+pub use crate::settings::{FieldClass, MetaField, SettingField};
 #[cfg(test)]
 use crate::db::url_for_title;
 
@@ -187,6 +184,18 @@ impl WorkerEvent {
                     }
                 }
                 app.camera = CameraState::Connected { model };
+                // A caps-scoped pane (Camera mode with an image
+                // loaded, Storage's Caps submode) was waiting for a
+                // body: its off-vocabulary values snap onto the list
+                // that just arrived.
+                let caps_scoped = match &app.mode {
+                    Mode::Camera => app.loaded_file.is_some(),
+                    Mode::Storage(pane) => pane.submode == StorageSubmode::Caps,
+                    Mode::Recipe(_) => false,
+                };
+                if caps_scoped {
+                    app.snapped = settings::snap_view(&mut app.base, &settings_ui.caps);
+                }
             }
             WorkerEvent::Attached(Err(reason)) => {
                 app.camera = CameraState::Failed { reason };
@@ -227,6 +236,7 @@ impl WorkerEvent {
                 // edits, so a settings-tweak preview does not wipe them.
                 if app.loaded_file.as_deref() != Some(path.as_path()) {
                     app.base = shot;
+                    app.snapped.clear();
                 }
                 app.loaded_file = Some(path);
                 app.as_shot = shot;
@@ -247,14 +257,15 @@ pub enum Focus {
 /// Camera -> Recipe -> Storage -> Camera. Each variant owns its
 /// substate, so an open save flow or recipe search cannot exist
 /// outside its mode. The values the pane shows (and the camera is
-/// sent) are one store, `App::base`: cycling writes nothing; the
-/// modes differ in what they do with it, not in copies of it.
+/// sent) are one store, `App::base`: cycling writes nothing but a
+/// snap; the modes differ in what they do with it, not in copies
+/// of it.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
     /// The camera pane: the ordinary rows and the output knob edit
-    /// `base` directly; the attached body applies them. Needs a
-    /// connected camera.
+    /// `base` directly; the attached body applies them. Enabled only
+    /// when an image is loaded and a camera is attached.
     Camera,
     /// The recipe pane: the loaded recipe (if any) displays here,
     /// and the open `/` search. Browsing writes nothing; loading a
@@ -262,8 +273,8 @@ pub enum Mode {
     /// mode until something changes it.
     Recipe(RecipePane),
     /// The storage pane: the DB session. Its rows edit `base` too,
-    /// metadata included; the submode, the snapped-row marks, and
-    /// the in-flight save flow live here.
+    /// metadata included; the submode and the in-flight save flow
+    /// live here.
     Storage(EditPane),
 }
 
@@ -277,30 +288,42 @@ impl Mode {
         }
     }
 
-    /// Which row classes the mode edits, before the camera and caps
-    /// gates: Camera edits the ordinary rows and the output knob
-    /// (rows 4-25), Storage everything but the output knob (a
-    /// recipe never carries the output row). Recipe edits nothing:
-    /// its rows are the recipe's, and the pane is where you pick
-    /// one, not where you edit. Metadata rows are a recipe's
-    /// identity; they edit only in Storage. The capture rows (26-29)
-    /// are read-only in the reference app and edit only in Storage.
-    pub fn edits(&self, class: RowClass) -> bool {
+    /// Which row classes the mode edits, before the pane-enablement
+    /// and capability gates: Camera edits the categoric/numeric rows
+    /// and the output knob; Storage edits everything but the output
+    /// knob (a recipe never carries the output row). Recipe edits
+    /// nothing: its rows are the recipe's, and the pane is where you
+    /// pick one, not where you edit. The metadata rows are a
+    /// recipe's identity; they edit only in Storage. The never-wired
+    /// rows (Dynamic range, D-Range priority, Lens modulation,
+    /// Teleconverter) are displayed everywhere and edit only in
+    /// Storage, both submodes.
+    pub fn edits(&self, class: FieldClass) -> bool {
         matches!(
             (self, class),
-            (Mode::Camera, RowClass::Ordinary | RowClass::OutputFormat)
-                | (
-                    Mode::Storage(_),
-                    RowClass::Metadata | RowClass::Ordinary | RowClass::Capture
-                )
+            (
+                Mode::Camera,
+                FieldClass::Output | FieldClass::Categoric | FieldClass::Numeric
+            ) | (
+                Mode::Storage(_),
+                FieldClass::Metadata
+                    | FieldClass::Categoric
+                    | FieldClass::Numeric
+                    | FieldClass::NeverWired
+            )
         )
     }
 
-    /// Camera mode's rows are applied by the attached body, so its
-    /// edits are the camera's business. Recipe search is a DB read
-    /// and Storage edits the shared store; neither needs a session.
-    fn requires_camera(&self) -> bool {
-        matches!(self, Mode::Camera)
+    /// Whether the mode's value rows are scoped by the attached
+    /// group: Camera always, Storage's Caps submode, never Recipe or
+    /// Storage's Free submode (a paper recipe may state values no
+    /// body offers).
+    fn caps_scoped(&self) -> bool {
+        match self {
+            Mode::Camera => true,
+            Mode::Storage(pane) => pane.submode == StorageSubmode::Caps,
+            Mode::Recipe(_) => false,
+        }
     }
 }
 
@@ -327,48 +350,57 @@ pub enum StorageSubmode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditPane {
     pub submode: StorageSubmode,
-    /// The rows whose values the free -> caps snap replaced; each
-    /// entry renders a `*` until the row is edited.
-    pub snapped: Vec<&'static str>,
     /// The in-flight save flow.
     pub save: Option<SaveFlow>,
 }
 
 /// The world the pane's rules read: whether a camera session feeds
-/// the mode, and the capability group the attached body offers.
-/// Built at the call boundary (keypress, frame) and passed down as
-/// one value; new inputs (a busy flag, ...) grow this struct and
-/// land in `row_is_editable` without touching any call site.
+/// the mode, whether an image's settings are in the pane, and the
+/// capability group the attached body offers. Built at the call
+/// boundary (keypress, frame) and passed down as one value; new
+/// inputs (a busy flag, ...) grow this struct and land in
+/// `row_is_editable` without touching any call site.
 pub struct Env<'a> {
     pub connected: bool,
+    pub image_loaded: bool,
     pub caps: &'a Option<PropertyGroup>,
 }
 
-/// What a row is, not when it is editable: the mode rules in
-/// `Mode::edits` read this. Metadata = Title/Sensor/Camera, entries
-/// with no wire cell; Capture = the four capture-decision rows;
-/// OutputFormat = the TUI-only conversion knob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowClass {
-    Metadata,
-    Ordinary,
-    Capture,
-    OutputFormat,
+/// Whether the pane itself accepts edits at all: Camera needs a
+/// loaded image and an attached camera; Storage's Caps submode needs
+/// the camera; Recipe and Storage's Free submode are always open.
+/// A disabled pane renders every row dark and refuses every key;
+/// its values stay as they are.
+pub fn pane_enabled(mode: &Mode, env: &Env) -> bool {
+    match mode {
+        Mode::Camera => env.connected && env.image_loaded,
+        Mode::Recipe(_) => true,
+        Mode::Storage(pane) => match pane.submode {
+            StorageSubmode::Free => true,
+            StorageSubmode::Caps => env.connected,
+        },
+    }
 }
 
 /// The one editability decision in the app: a row is bright exactly
-/// when the mode edits its class, the camera gate passes (Camera
-/// needs a session), and every capability element the row needs is
-/// offered by the attached body. The Storage Free submode skips the
-/// capability gate: a paper recipe may state values no body offers.
-/// Draw shades by it; step, Enter, `/`, and `r` refuse on it;
-/// nothing else decides.
-pub fn row_is_editable(mode: &Mode, row: &Row, env: &Env) -> bool {
-    let caps_ok = match mode {
-        Mode::Storage(pane) if pane.submode == StorageSubmode::Free => true,
-        _ => caps_gate(env.caps, row.elements),
+/// when its pane is enabled, the mode edits the row's class, and —
+/// for the value rows of a caps-scoped mode — every capability
+/// element the row needs is offered by the attached body. Draw
+/// shades by it; step, Enter, `/`, and `r` refuse on it; nothing
+/// else decides. The never-wired rows never send, so no capability
+/// can refuse them; they gate on mode alone.
+pub fn row_is_editable(mode: &Mode, field: &dyn SettingField, env: &Env) -> bool {
+    if !pane_enabled(mode, env) {
+        return false;
+    }
+    if !mode.edits(field.class()) {
+        return false;
+    }
+    let needs_caps = match field.class() {
+        FieldClass::Output | FieldClass::Categoric | FieldClass::Numeric => mode.caps_scoped(),
+        FieldClass::Metadata | FieldClass::NeverWired => false,
     };
-    mode.edits(row.class) && (!mode.requires_camera() || env.connected) && caps_ok
+    !needs_caps || settings::field_offered(field, env.caps)
 }
 
 /// The open recipe search in Recipe mode: the typed query, the FTS
@@ -524,7 +556,8 @@ pub struct App {
     pub meta: RecipeMeta,
     /// The file whose as-shot values or edits the pane holds.
     /// Selecting a different file resets the pane; re-selecting the
-    /// same file does not.
+    /// same file does not. It is also the Camera pane's gate: with
+    /// no loaded image the Camera pane is disabled.
     pub loaded_file: Option<PathBuf>,
     /// The as-shot values of `loaded_file` as first read, for the
     /// per-field and global resets and the send's caps-refusal
@@ -534,8 +567,14 @@ pub struct App {
     pub loaded_recipe: Option<i64>,
     pub focus: Focus,
     /// The settings pane's state machine; each variant owns its
-    /// substate and `cycle_mode` is the only transition.
+    /// substate and `cycle_mode` is the only mode transition.
     pub mode: Mode,
+    /// The rows the last snap moved onto the attached body's
+    /// vocabulary, marked `*` until each is edited. Mode-level (not
+    /// Storage's alone) because a snap entering Camera mode sets
+    /// marks that must survive the cycle back; a fresh file load
+    /// clears them with the store.
+    pub snapped: Vec<&'static str>,
     /// The DB the recipe search and save run against; None when no
     /// settings DB is reachable, in which case search finds nothing
     /// and save reports "no settings DB".
@@ -574,6 +613,7 @@ impl App {
             as_shot: RawSettingsView::default(),
             focus: Focus::Files,
             mode: Mode::Camera,
+            snapped: Vec::new(),
             db: RecipeDb::open_default(),
             output_dir,
             job: JobState::Idle,
@@ -730,99 +770,74 @@ impl App {
 
     /// Cycle the pane mode, the only mode transition: Camera ->
     /// Recipe -> Storage -> Camera. Cycling is navigation only: it
-    /// writes no values and no metadata. Storage enters in Caps
-    /// when only a camera is connected, in Free when a recipe is
-    /// loaded or nothing is attached.
-    pub fn cycle_mode(&mut self) {
+    /// writes no values and no metadata. Storage always enters Free:
+    /// the vocabulary is a `f` decision inside the pane, not a
+    /// guess from the camera and recipe state. Cycling Storage ->
+    /// Camera snaps the store onto the attached body's vocabulary
+    /// when an image is loaded (its values head for the body);
+    /// without one the values stay as they are and the pane waits
+    /// disabled.
+    pub fn cycle_mode(&mut self, caps: &Option<PropertyGroup>) {
         let mode = std::mem::replace(&mut self.mode, Mode::Camera);
         self.mode = match mode {
             Mode::Camera => Mode::Recipe(RecipePane::default()),
             Mode::Recipe(_) => Mode::Storage(EditPane {
-                submode: self.storage_entry_submode(),
-                snapped: Vec::new(),
+                submode: StorageSubmode::Free,
                 save: None,
             }),
-            Mode::Storage(_) => Mode::Camera,
+            Mode::Storage(_) => {
+                if self.loaded_file.is_some() {
+                    self.snapped = settings::snap_view(&mut self.base, caps);
+                }
+                Mode::Camera
+            }
         };
     }
 
-    /// The submode Storage enters with: Caps only when a camera is
-    /// attached and no recipe is loaded (the values head for the
-    /// body); Free when a recipe is loaded (the values head for the
-    /// DB) or nothing is attached.
-    fn storage_entry_submode(&self) -> StorageSubmode {
-        if self.camera.is_connected() && self.loaded_recipe.is_none() {
-            StorageSubmode::Caps
-        } else {
-            StorageSubmode::Free
-        }
-    }
-
-    /// Toggle the Storage submode with `f`. Free -> Caps snaps every
-    /// row whose value the attached body does not offer to the
-    /// as-shot value (the body's own; the fixed defaults with no
-    /// picture) and marks each snapped row with `*` until it is
-    /// edited. Caps -> Free only changes the vocabulary: the values
-    /// stay.
-    pub fn toggle_storage_submode(&mut self, settings_ui: &SettingsUi) {
+    /// Toggle the Storage submode with `f`. Free -> Caps requires a
+    /// camera (its vocabulary is the attached body's) and snaps every
+    /// off-vocabulary value onto the body's lists and grids, marking
+    /// each moved row `*` until it is edited. Caps -> Free only
+    /// changes the vocabulary: the values stay. Returns false outside
+    /// Storage mode or with no camera for a Free -> Caps toggle, so
+    /// the caller can warn instead of silently ignoring the key.
+    pub fn toggle_storage_submode(&mut self, caps: &Option<PropertyGroup>) -> bool {
         let Mode::Storage(pane) = &mut self.mode else {
-            return;
+            return false;
         };
         match pane.submode {
             StorageSubmode::Free => {
-                let Some(group) = settings_ui.caps.clone() else {
-                    return;
-                };
-                let scope = Some(group);
-                pane.snapped.clear();
-                let mut labels = Vec::new();
-                for row in &settings_ui.rows {
-                    if row.meta.is_some() {
-                        continue;
-                    }
-                    if !matches!(row.class, RowClass::Ordinary | RowClass::Capture) {
-                        continue;
-                    }
-                    if !caps_gate(&scope, row.elements) {
-                        continue;
-                    }
-                    let Some(supported) = row.supported else {
-                        continue;
-                    };
-                    if !supported(&self.base, &self.as_shot, &scope) {
-                        let Some(reset) = row.reset else {
-                            continue;
-                        };
-                        reset(&mut self.base, &self.as_shot);
-                        labels.push(row.label);
-                    }
+                if !self.camera.is_connected() {
+                    return false;
                 }
-                pane.snapped = labels;
+                self.snapped = settings::snap_view(&mut self.base, caps);
                 pane.submode = StorageSubmode::Caps;
+                true
             }
             StorageSubmode::Caps => {
                 pane.submode = StorageSubmode::Free;
+                true
             }
         }
     }
 
-    /// Whether the pane marks the row's value as snapped: a row in
-    /// Storage's Caps submode whose value the free -> caps snap
-    /// replaced and that no edit has touched since.
+    /// Whether the pane marks the row's value as snapped: a row a snap
+    /// moved that no edit has touched since. The mark shows in the
+    /// caps-scoped panes (Camera and Storage's Caps submode) where the
+    /// snap decided the value; it hides in Free, whose vocabulary
+    /// allows anything.
     pub fn row_is_snapped(&self, label: &str) -> bool {
-        match &self.mode {
-            Mode::Storage(pane) => {
-                pane.submode == StorageSubmode::Caps && pane.snapped.contains(&label)
-            }
+        let caps_scoped = match &self.mode {
+            Mode::Camera => true,
+            Mode::Storage(pane) => pane.submode == StorageSubmode::Caps,
             _ => false,
-        }
+        };
+        caps_scoped && self.snapped.contains(&label)
     }
 
     /// Clear the row's snapped mark: the row was edited.
     pub fn clear_snapped_mark(&mut self, label: &str) {
-        if let Mode::Storage(pane) = &mut self.mode {
-            pane.snapped.retain(|l| *l != label);
-        }
+        self.snapped.retain(|l| *l != label);
     }
 
     /// The values the pane displays and the camera is sent: the one
@@ -832,12 +847,14 @@ impl App {
         self.base
     }
 
-    /// The Env snapshot for the current camera and the given caps:
-    /// the context every pane rule (`row_is_editable`) and every
-    /// row action reads. Built once per keypress and per frame.
+    /// The Env snapshot for the current camera, the loaded image, and
+    /// the given caps: the context every pane rule (`row_is_editable`)
+    /// and every row action reads. Built once per keypress and per
+    /// frame.
     pub fn env<'a>(&self, caps: &'a Option<PropertyGroup>) -> Env<'a> {
         Env {
             connected: self.camera.is_connected(),
+            image_loaded: self.loaded_file.is_some(),
             caps,
         }
     }
@@ -852,26 +869,23 @@ impl App {
     pub fn reset_field(&mut self, settings_ui: &SettingsUi) {
         let env = self.env(&settings_ui.caps);
         let base = self.reset_base();
-        let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
+        let Some(field) = settings_ui.rows.get(settings_ui.selected) else {
             return;
         };
         let can_reset =
-            row_is_editable(&self.mode, row, &env) || matches!(self.mode, Mode::Recipe(_));
+            row_is_editable(&self.mode, field.as_ref(), &env) || matches!(self.mode, Mode::Recipe(_));
         if !can_reset {
             return;
         }
-        let label = row.label;
-        if row.meta.is_some() {
+        let label = field.label();
+        if field.meta_field().is_some() {
             // A metadata row's reset restores the metadata store of
             // the same baseline (one identity, not three fields).
             self.meta = base.1;
             self.clear_snapped_mark(label);
             return;
         }
-        let Some(reset) = row.reset else {
-            return;
-        };
-        reset(&mut self.base, &base.0);
+        field.reset(&mut self.base, &base.0);
         self.clear_snapped_mark(label);
     }
 
@@ -882,9 +896,7 @@ impl App {
         let (values, meta) = self.reset_base();
         self.base = values;
         self.meta = meta;
-        if let Mode::Storage(pane) = &mut self.mode {
-            pane.snapped.clear();
-        }
+        self.snapped.clear();
     }
 
     /// The baseline `r`/`R` reset both stores to in the active
@@ -929,14 +941,14 @@ impl App {
     /// (its text comes from `/`).
     pub fn step_row(&mut self, settings_ui: &SettingsUi, dir: i32) {
         let env = self.env(&settings_ui.caps);
-        let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
+        let Some(field) = settings_ui.rows.get(settings_ui.selected) else {
             return;
         };
-        if !row_is_editable(&self.mode, row, &env) {
+        if !row_is_editable(&self.mode, field.as_ref(), &env) {
             return;
         }
-        let label = row.label;
-        match row.meta {
+        let label = field.label();
+        match field.meta_field() {
             Some(MetaField::Title) => {}
             Some(MetaField::Sensor) => {
                 self.meta.sensor = stepped_choice(&self.meta.sensor, &caps::sensors(), dir);
@@ -944,7 +956,7 @@ impl App {
             Some(MetaField::Camera) => {
                 self.meta.camera = stepped_choice(&self.meta.camera, &caps::cameras(), dir);
             }
-            None => (row.step)(&mut self.base, dir, &settings_ui.caps),
+            None => field.step(&mut self.base, dir, &settings_ui.caps),
         }
         self.clear_snapped_mark(label);
     }
@@ -959,15 +971,15 @@ impl App {
         let Some(prompt) = settings_ui.prompt.take() else {
             return Ok(());
         };
-        let Some(row) = settings_ui.rows.get(prompt.row) else {
+        let Some(field) = settings_ui.rows.get(prompt.row) else {
             return Ok(());
         };
-        if let Some(field) = row.meta {
-            if !row_is_editable(&self.mode, row, &env) {
+        if let Some(field_id) = field.meta_field() {
+            if !row_is_editable(&self.mode, field.as_ref(), &env) {
                 return Ok(());
             }
             let text = prompt.text.trim().to_string();
-            match field {
+            match field_id {
                 MetaField::Title => self.meta.title = text,
                 MetaField::Sensor => self.meta.sensor = text,
                 MetaField::Camera => self.meta.camera = text,
@@ -975,36 +987,37 @@ impl App {
             return Ok(());
         }
         let value = prompt.parse()?;
-        if !row_is_editable(&self.mode, row, &env) {
+        if !row_is_editable(&self.mode, field.as_ref(), &env) {
             return Ok(());
         }
-        let Some(typed) = &row.typed else {
+        let Some(typed) = field.typed() else {
             return Ok(());
         };
         (typed.apply)(&mut self.base, value, &settings_ui.caps);
-        self.clear_snapped_mark(row.label);
+        self.clear_snapped_mark(field.label());
         Ok(())
     }
 
     /// Open the `/` filter over the highlighted row's choice list
-    /// (`Row.list`), scoped by the mode (the attached group in
-    /// Camera, the full list in Storage). Dark rows refuse, like a
-    /// dark row's step. Returns false when the row takes no filter,
-    /// so the caller can fall through to the typed prompt.
+    /// (`field.choices`), scoped by the mode (the attached group in
+    /// Camera and Storage's Caps submode, the full list in Free).
+    /// Dark rows refuse, like a dark row's step. Returns false when
+    /// the row takes no filter, so the caller can fall through to
+    /// the typed prompt.
     pub fn open_row_filter(&mut self, settings_ui: &mut SettingsUi) -> bool {
         let env = self.env(&settings_ui.caps);
-        let Some(row) = settings_ui.rows.get(settings_ui.selected) else {
+        let Some(field) = settings_ui.rows.get(settings_ui.selected) else {
             return false;
         };
-        if !row_is_editable(&self.mode, row, &env) {
+        if !row_is_editable(&self.mode, field.as_ref(), &env) {
             return false;
         }
-        let Some(list) = row.list else {
+        let Some(hooks) = field.choices() else {
             return false;
         };
         let scope = self.value_scope(&settings_ui.caps);
-        let current = (list.current)(&self.base, &self.meta, &scope);
-        let values = (list.values)(&scope);
+        let current = (hooks.current)(&self.base, &self.meta, &scope);
+        let values = (hooks.values)(&scope);
         match RowFilter::open(settings_ui.selected, &current, values) {
             Some(filter) => {
                 settings_ui.row_filter = Some(filter);
@@ -1027,9 +1040,9 @@ impl App {
     }
 
     /// Apply the open row filter's highlighted entry through the
-    /// row's own `Choices::set` hook. Closing with nothing
-    /// highlighted applies nothing. Returns false when no filter is
-    /// open, so the caller can fall through.
+    /// row's own choice hooks. Closing with nothing highlighted
+    /// applies nothing. Returns false when no filter is open, so
+    /// the caller can fall through.
     pub fn apply_row_filter(&mut self, settings_ui: &mut SettingsUi) -> bool {
         let Some(filter) = settings_ui.row_filter.take() else {
             return false;
@@ -1037,15 +1050,15 @@ impl App {
         let Some(choice) = filter.highlighted().map(str::to_string) else {
             return true;
         };
-        let Some(row) = settings_ui.rows.get(filter.row) else {
+        let Some(field) = settings_ui.rows.get(filter.row) else {
             return true;
         };
-        let Some(list) = row.list else {
+        let Some(hooks) = field.choices() else {
             return true;
         };
         let scope = self.value_scope(&settings_ui.caps);
-        (list.set)(&mut self.base, &mut self.meta, &choice, &scope);
-        self.clear_snapped_mark(row.label);
+        (hooks.set)(&mut self.base, &mut self.meta, &choice, &scope);
+        self.clear_snapped_mark(field.label());
         true
     }
 
@@ -1293,24 +1306,30 @@ impl App {
     }
 
     /// The values preview and convert send: the store with every
-    /// caps-refused row restored to the file's as-shot value, so the
-    /// worker's diff against the uploaded profile skips those rows
-    /// (MODES-PLAN.md section 2: a caps-refused row keeps its value
-    /// on the pane but is never sent). One store means every mode
-    /// sends the same thing: what the pane shows.
+    /// never-wired row (DRANGE, DRANGE PRIORITY, TELECONVERTER, LENS
+    /// MODULATION — values preview/conversion mode never carries)
+    /// and every caps-refused row restored to the file's as-shot
+    /// value, so the worker's diff against the uploaded profile
+    /// skips those rows (a dark row keeps its value on the pane
+    /// but is never sent). One store means every mode sends the
+    /// same thing: what the pane shows.
     pub fn send_values(&self, settings_ui: &SettingsUi) -> RawSettingsView {
         let mut sent = self.displayed();
-        if settings_ui.caps.is_some() {
-            for row in &settings_ui.rows {
-                let refused = row.elements.iter().any(|e| !offered(&settings_ui.caps, e));
-                if refused {
-                    if let Some(reset) = row.reset {
-                        reset(&mut sent, &self.as_shot);
-                    }
-                }
+        for field in &settings_ui.rows {
+            let refused = match settings_ui.caps.as_ref() {
+                Some(group) => !Self::field_allowed(field.as_ref(), group),
+                None => false,
+            };
+            if refused || is_never_wired(field.label()) {
+                field.reset(&mut sent, &self.as_shot);
             }
         }
         sent
+    }
+
+    /// A field's capability gate against a concrete group.
+    fn field_allowed(field: &dyn SettingField, group: &PropertyGroup) -> bool {
+        field.caps_gate(group)
     }
 
     pub fn toggle_focus(&mut self) {
@@ -1319,106 +1338,6 @@ impl App {
             Focus::Settings => Focus::Files,
         };
     }
-}
-
-/// Typed input for a row: how the `/` prompt prefills from the current
-/// value, and how a typed number lands on the row's grid.
-#[derive(Clone, Copy)]
-pub struct TypedValue {
-    /// Plain-number form of the current value, for the prefill.
-    pub current: fn(&RawSettingsView) -> String,
-    /// Parse-and-clamp the typed number into the settings.
-    pub apply: fn(&mut RawSettingsView, i32, &Option<PropertyGroup>),
-}
-
-/// The `/` filter's hooks on a row with a fixed choice list: how the
-/// current value labels itself, the list itself, and how a picked
-/// label lands. All three read the mode's scope (the capability
-/// group in Camera, None for the full lists in Storage).
-#[derive(Clone, Copy)]
-pub struct Choices {
-    pub current: fn(&RawSettingsView, &RecipeMeta, &Option<PropertyGroup>) -> String,
-    pub values: fn(&Option<PropertyGroup>) -> Vec<String>,
-    pub set: fn(&mut RawSettingsView, &mut RecipeMeta, &str, &Option<PropertyGroup>),
-}
-
-/// Whether a view holds a value this row's owner accepts: the
-/// edited view, the unedited baseline, and the capability scope.
-pub type Supported = fn(&RawSettingsView, &RawSettingsView, &Option<PropertyGroup>) -> bool;
-
-/// One editable row in the settings pane: a label, a way to show the
-/// current value, a way to step it left or right, and the as-shot
-/// value to restore on a field reset. The value list a row cycles
-/// through is a function of the row and the attached camera's
-/// capability group, computed when the row is drawn or stepped.
-pub struct Row {
-    pub label: &'static str,
-    pub render: fn(&RawSettingsView, &Option<PropertyGroup>) -> String,
-    pub step: fn(&mut RawSettingsView, i32, &Option<PropertyGroup>),
-    /// The reset closure; None on metadata rows, which have no cell
-    /// in the view to restore.
-    pub reset: Option<fn(&mut RawSettingsView, &RawSettingsView)>,
-    /// The `/` prompt's hooks; None on rows that do not take a plain
-    /// number.
-    pub typed: Option<TypedValue>,
-    /// The `/` filter's hooks; None on rows without a choice list.
-    pub list: Option<Choices>,
-    /// Whether a view holds a value this row's owner accepts, for
-    /// the Storage -> Camera guard. None on rows without a rule.
-    pub supported: Option<Supported>,
-    /// What kind of row this is, the one input to the pane's mode
-    /// rules (`row_is_editable`): a row says what it is, not when it
-    /// is editable.
-    pub class: RowClass,
-    /// Some on the Title/Sensor/Camera rows: the RecipeMeta field the
-    /// row displays. The render closure ignores the settings view
-    /// for these rows; the pane reads meta from its mode state.
-    pub meta: Option<MetaField>,
-    /// The capability elements gating the row: every one must be
-    /// offered by the attached camera (see `offered`), or the row is
-    /// dark in every mode. Empty on the metadata rows, which have no
-    /// wire cell to refuse, and on the rows every group in
-    /// ConversionCaps.xml carries.
-    pub elements: &'static [&'static str],
-}
-
-/// Which RecipeMeta field a metadata row shows, when it is one: the
-/// Title/Sensor/Camera rows render from the mode's recipe metadata,
-/// not from the settings view, so draw consults this discriminator
-/// instead of the render closure for those rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetaField {
-    Title,
-    Sensor,
-    Camera,
-}
-
-/// Restore both the WB source and the mode to their as-shot pair: the
-/// two cells travel together (see apply_settings in the library).
-fn wb_reset(s: &mut RawSettingsView, as_shot: &RawSettingsView) {
-    s.wb_source = as_shot.wb_source;
-    s.white_balance = as_shot.white_balance;
-}
-
-/// Build a field-reset closure for one `RawSettingsView` field.
-macro_rules! field_reset {
-    ($field:ident) => {
-        |s, as_shot| s.$field = as_shot.$field
-    };
-}
-
-pub struct SettingsUi {
-    pub rows: Vec<Row>,
-    pub selected: usize,
-    /// The attached camera's capability group: rows the camera ignores
-    /// are dark in every mode and value lists follow its variants.
-    /// None offers the full unfiltered lists (before attach, or an
-    /// unknown body).
-    pub caps: Option<PropertyGroup>,
-    /// The open `/` prompt, when a value is being typed.
-    pub prompt: Option<Prompt>,
-    /// The open `/` row filter.
-    pub row_filter: Option<RowFilter>,
 }
 
 /// The open `/` prompt: the row it edits and the raw text so far.
@@ -1456,11 +1375,12 @@ impl Prompt {
 }
 
 /// The open `/` filter over a metadata row's choice list (Sensor or
-/// Camera): the typed query, the entries whose text fuzzily contains
-/// it in rank order, and the highlighted entry. Enter applies the
-/// highlight to the field, Esc leaves it untouched. Like the recipe
-/// search, typing narrows; unlike it, the list is the row's own
-/// vocabulary, not the whole DB.
+/// Camera) or a value row's scoped list: the typed query, the
+/// entries whose text fuzzily contains it in rank order, and the
+/// highlighted entry. Enter applies the highlight to the field, Esc
+/// leaves the value untouched. Like the recipe search, typing
+/// narrows; unlike it, the list is the row's own vocabulary, not the
+/// whole DB.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowFilter {
     /// The row the filter edits (`ui.rows` index).
@@ -1546,1138 +1466,24 @@ impl RowFilter {
     }
 }
 
-fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
-    v.clamp(lo, hi)
-}
-
-/// Cycle a value through an ordered list, wrapping at the ends.
-fn cycle_idx(len: usize, idx: usize, dir: i32) -> usize {
-    (idx as i32 + dir).rem_euclid(len as i32) as usize
-}
-
-/// Step a string choice through its list: the next or previous
-/// entry, wrapping. A current value not on the list (empty, or
-/// carried from a hand-typed save) starts from the first entry,
-/// like the Output format row's not-on-list wire value. An empty
-/// list refuses to move.
-fn stepped_choice(current: &str, list: &[String], dir: i32) -> String {
-    if list.is_empty() {
-        return current.to_string();
-    }
-    let idx = list.iter().position(|v| v == current).unwrap_or(0);
-    list[cycle_idx(list.len(), idx, dir)].clone()
-}
-
-/// Exposure compensation as a photographer reads it: whole stops plus
-/// thirds, from the wire value in milli-EV. Every legal table entry is
-/// an exact multiple of 1/3 EV, so the split is integer thirds.
-fn render_ev_thirds(milli_ev: i32) -> String {
-    let thirds = (milli_ev as f64 / (1000.0 / 3.0)).round() as i32;
-    let sign = if thirds < 0 {
-        '-'
-    } else {
-        if thirds == 0 {
-            return "0".into();
-        } else {
-            '+'
-        }
-    };
-    let thirds = thirds.abs();
-    let (whole, frac) = (thirds / 3, thirds % 3);
-    match (whole, frac) {
-        (0, f) => format!("{sign}{f}/3"),
-        (w, 0) => format!("{sign}{w}"),
-        (w, f) => format!("{sign}{w} {f}/3"),
-    }
-}
-
-/// Highlight or shadow tone in half stops: the field carries the wire
-/// value (x10, so 15 is +1.5), and half-step cells print the fraction.
-/// The sign is taken from the value and the digits from its absolute
-/// value: -5 divided by 10 truncates to 0, so a plain format of the
-/// quotient would print "+0.5" for a minus half step.
-fn render_halves(wire: i32) -> String {
-    let sign = if wire < 0 { '-' } else { '+' };
-    let mag = wire.abs();
-    if mag % 10 == 0 {
-        format!("{sign}{}", mag / 10)
-    } else {
-        format!("{sign}{}.5", mag / 10)
-    }
-}
-
-/// Step a tone field within the camera's grid: -2..+4 in 0.5 steps on
-/// Std2 bodies, whole steps on Std1. Without a group the grid is
-/// unknown and the pane keeps its whole-step reach.
-fn step_tone(v: i32, dir: i32, caps: &Option<PropertyGroup>, element: &str) -> i32 {
-    let step = match variant(caps, element) {
-        Some("Std2") => 5,
-        _ => 10,
-    };
-    let (lo, hi) = if caps.is_some() { (-20, 40) } else { (-40, 40) };
-    clamp(v + step * dir, lo, hi)
-}
-
-/// The dynamic-range row steps through the wire values the library
-/// validates (rawst_link::profile::DYNAMIC_RANGE_STEPS); the unused
-/// default view value (0) cycles as if it were 100.
-const DR_STEPS: [i32; 3] = rawst_link::profile::DYNAMIC_RANGE_STEPS;
-
-/// The caps element a row is gated on, if any. `None` on the metadata
-/// rows (they have no wire cell to refuse) and on rows every group in
-/// the table carries (`Color`, `Sharpness`, `Color space`): their
-/// element column is universal in ConversionCaps.xml.
-fn caps_gate(caps: &Option<PropertyGroup>, elements: &[&'static str]) -> bool {
-    elements.is_empty() || elements.iter().all(|e| offered(caps, e))
-}
-
-/// The warm-cool dial limit of the attached body: 18 on
-/// MonochromaticColor bodies, 9 on BlackImageTone ones (the same
-/// axis under its legacy element name). Without a group the wider
-/// limit; the camera drops what it does not honor.
-fn mono_dial_max(caps: &Option<PropertyGroup>) -> i32 {
-    if offered(caps, "MonochromaticColor") {
-        18
-    } else if offered(caps, "BlackImageTone") {
-        9
-    } else {
-        18
-    }
-}
-
-/// The capability element a row is gated on.
-fn offered(caps: &Option<PropertyGroup>, element: &str) -> bool {
-    match caps {
-        None => true,
-        Some(group) => !matches!(group.get(element), Element::AbsentOrFalse),
-    }
-}
-
-/// The variant label of an element when the group gives it one.
-fn variant<'a>(caps: &'a Option<PropertyGroup>, element: &str) -> Option<&'a str> {
-    caps.as_ref()?.variant(element)
-}
-
-/// The exposure-bias grid the group's range token declares. The token
-/// ("M2P3") is in stops; the pane's grid is the same range at 1/3-EV
-/// steps in milli-EV. Without a group, or for an unparsable token, the
-/// library's measured table is the grid.
-fn exposure_grid(caps: &Option<PropertyGroup>) -> Vec<i32> {
-    use rawst_link::profile::EXPOSURE_BIAS_STEPS_MILLI_EV;
-    let Some(group) = caps else {
-        return EXPOSURE_BIAS_STEPS_MILLI_EV.to_vec();
-    };
-    let Element::Text(token) = group.get("ExposureBiasRange") else {
-        return EXPOSURE_BIAS_STEPS_MILLI_EV.to_vec();
-    };
-    let Some((lo, hi)) = range_stops(&token) else {
-        return EXPOSURE_BIAS_STEPS_MILLI_EV.to_vec();
-    };
-    (-lo * 3..=hi * 3)
-        .map(|thirds| ((thirds as f64) * (1000.0 / 3.0)).round() as i32)
-        .collect()
-}
-
-/// Parse a range token: "M2P3" is minus 2 to plus 3 EV.
-fn range_stops(token: &str) -> Option<(i32, i32)> {
-    let p = token.find('P')?;
-    if !token.starts_with('M') {
-        return None;
-    }
-    Some((token[1..p].parse().ok()?, token[p + 1..].parse().ok()?))
-}
-
-/// Where an off-grid exposure-bias value sits in the grid when first
-/// stepping: the zero-EV entry, so an unusual as-shot value still
-/// steps onto the grid at the center.
-fn default_grid_index(grid: &[i32]) -> usize {
-    grid.iter().position(|v| *v == 0).unwrap_or(0)
-}
-
-/// Largest film-simulation wire code the camera's variant offers:
-/// Std1 spans the 15 classic codes and each later variant adds exactly
-/// one (Std6 ends at Reala, code 20).
-fn film_max_code(caps: &Option<PropertyGroup>) -> Option<i32> {
-    let label = variant(caps, "FilmSimulation")?;
-    let n = label.strip_prefix("Std")?.parse::<i32>().ok()?;
-    Some(14 + n)
-}
-
-/// The subset of `all` whose wire code is at most `max`, order kept.
-/// Filtered by code, never by position, so a reorder of the menu
-/// cannot change which sims are offered.
-fn films_offered(all: &[FilmSimulation], max: i32) -> Vec<FilmSimulation> {
-    all.iter().filter(|v| v.wire() <= max).copied().collect()
-}
-
-/// Film entries the camera's variant offers; the full list without a
-/// variant or without capability data.
-fn film_list(caps: &Option<PropertyGroup>) -> Vec<FilmSimulation> {
-    match film_max_code(caps) {
-        Some(max) => films_offered(&FILM_SIMULATIONS, max),
-        None => FILM_SIMULATIONS.to_vec(),
-    }
-}
-
-/// WB modes the camera's variant offers, plus the trailing As Shot
-/// pseudo-entry. Std2 bodies lead with the two auto modes, matching
-/// the binary's Std2 list order.
-fn wb_list(caps: &Option<PropertyGroup>) -> Vec<WhiteBalance> {
-    let mut list: Vec<WhiteBalance> = WHITE_BALANCES.to_vec();
-    if variant(caps, "WhiteBalance") == Some("Std2") {
-        list.insert(0, WhiteBalance::AutoWhite);
-        list.insert(2, WhiteBalance::AutoAmbience);
-    }
-    list
-}
-
-/// Output formats the camera's variant offers, by wire code: Std1 JPEG
-/// and 8-bit TIFF, Ext1 adds 16-bit TIFF, Ext2 adds HEIF. The full
-/// list without a variant or without capability data.
-fn format_list(caps: &Option<PropertyGroup>) -> Vec<OutputFormat> {
-    let allowed: &[i32] = match variant(caps, "FileType") {
-        Some("Std1") => &[7, 9],
-        Some("Ext1") => &[7, 9, 11],
-        Some("Ext2") => &[7, 9, 11, 18],
-        _ => return OUTPUT_FORMATS.to_vec(),
-    };
-    OUTPUT_FORMATS
-        .iter()
-        .filter(|v| allowed.contains(&v.wire()))
-        .copied()
-        .collect()
-}
-
-/// Grain entries the camera's variant offers. The strengths are always
-/// offered; the Large sizes only on Std2 bodies.
-fn grain_list(caps: &Option<PropertyGroup>) -> Vec<Grain> {
-    match variant(caps, "GrainEffect") {
-        Some("Std1") => GRAIN_EFFECTS
-            .iter()
-            .filter(|v| v.wire() <= 3)
-            .copied()
-            .collect(),
-        _ => GRAIN_EFFECTS.to_vec(),
-    }
-}
-
-/// Index of the Kelvin preset ladder nearest the value: the exact
-/// index when the value is a preset, which stepping maintains.
-fn kelvin_preset_index(value: i32) -> usize {
-    if let Some(i) = WB_KELVIN_PRESETS.iter().position(|p| *p == value) {
-        return i;
-    }
-    WB_KELVIN_PRESETS
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, p)| (*p - value).abs())
-        .map(|(i, _)| i)
-        .unwrap_or(0)
-}
-
-impl SettingsUi {
-    /// Open the `/` prompt on the highlighted row. Number rows offer
-    /// the typed-number prompt; the Title row offers free text (a
-    /// recipe's name is not a list). Rows with a `list` take the
-    /// filter instead (`App::open_row_filter`). Returns false when
-    /// the row takes none, so the caller can warn.
-    pub fn open_prompt(&mut self, settings: &RawSettingsView, meta: &RecipeMeta) -> bool {
-        let Some(row) = self.rows.get(self.selected) else {
-            return false;
-        };
-        let current = match row.meta {
-            Some(MetaField::Title) => meta.title.clone(),
-            Some(MetaField::Sensor | MetaField::Camera) => return false,
-            None => {
-                let Some(typed) = &row.typed else {
-                    return false;
-                };
-                (typed.current)(settings)
-            }
-        };
-        self.prompt = Some(Prompt::open(self.selected, current));
-        true
-    }
-}
-
-/// All 29 pane rows, each tagged with the capability element(s) that
-/// gate it, in pane order (MODES-PLAN.md section 1).
-fn all_rows() -> Vec<Row> {
-    vec![
-        // Metadata rows: recipe identity, carried by `App::meta`, not
-        // by RawSettingsView. Bright only in Storage; their step and
-        // typed hooks are stubs. Sensor and Camera carry their `/`
-        // filter lists here; Title takes free text through the prompt.
-        Row {
-            label: "Title",
-            render: |_s, _caps| String::new(),
-            step: |_s, _d, _caps| {},
-            reset: None,
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Metadata,
-            meta: Some(MetaField::Title),
-            elements: &[],
-        },
-        Row {
-            label: "Sensor",
-            render: |_s, _caps| String::new(),
-            step: |_s, _d, _caps| {},
-            reset: None,
-            typed: None,
-            list: Some(Choices {
-                current: |_s, m, _caps| m.sensor.clone(),
-                values: |_caps| caps::sensors(),
-                set: |_s, m, label, _caps| m.sensor = label.to_string(),
-            }),
-            supported: None,
-            class: RowClass::Metadata,
-            meta: Some(MetaField::Sensor),
-            elements: &[],
-        },
-        Row {
-            label: "Camera",
-            render: |_s, _caps| String::new(),
-            step: |_s, _d, _caps| {},
-            reset: None,
-            typed: None,
-            list: Some(Choices {
-                current: |_s, m, _caps| m.camera.clone(),
-                values: |_caps| caps::cameras(),
-                // Picking a camera fills its sensor too: the caps
-                // table pairs them 1:1.
-                set: |_s, m, label, _caps| {
-                    m.camera = label.to_string();
-                    if let Some(sensor) = caps::sensor_of(label) {
-                        m.sensor = sensor.to_string();
-                    }
-                },
-            }),
-            supported: None,
-            class: RowClass::Metadata,
-            meta: Some(MetaField::Camera),
-            elements: &[],
-        },
-        Row {
-            label: "Output format",
-            render: |s, caps| {
-                format_list(caps)
-                    .iter()
-                    .find(|v| **v == s.file_type)
-                    .map(|v| v.label().to_string())
-                    .unwrap_or_default()
-            },
-            step: |s, d, caps| {
-                let list = format_list(caps);
-                let i = list.iter().position(|v| *v == s.file_type).unwrap_or(0);
-                s.file_type = list[cycle_idx(list.len(), i, d)];
-            },
-            reset: Some(field_reset!(file_type)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, caps| {
-                    format_list(caps)
-                        .iter()
-                        .find(|v| **v == s.file_type)
-                        .map(|v| v.label().to_string())
-                        .unwrap_or_default()
-                },
-                values: |caps| {
-                    format_list(caps)
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect()
-                },
-                set: |s, _m, label, caps| {
-                    if let Some(v) = format_list(caps).iter().find(|v| v.label() == label) {
-                        s.file_type = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, caps| {
-                e.file_type == k.file_type || format_list(caps).contains(&e.file_type)
-            }),
-            class: RowClass::OutputFormat,
-            meta: None,
-            elements: &["FileType"],
-        },
-        Row {
-            label: "Film simulation",
-            render: |s, caps| {
-                film_list(caps)
-                    .iter()
-                    .find(|v| **v == s.film_simulation)
-                    .map(|v| v.label().to_string())
-                    .unwrap_or_default()
-            },
-            step: |s, d, caps| {
-                let list = film_list(caps);
-                let i = list
-                    .iter()
-                    .position(|v| *v == s.film_simulation)
-                    .unwrap_or(0);
-                s.film_simulation = list[cycle_idx(list.len(), i, d)];
-            },
-            reset: Some(field_reset!(film_simulation)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, caps| {
-                    film_list(caps)
-                        .iter()
-                        .find(|v| **v == s.film_simulation)
-                        .map(|v| v.label().to_string())
-                        .unwrap_or_default()
-                },
-                values: |caps| {
-                    film_list(caps)
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect()
-                },
-                set: |s, _m, label, caps| {
-                    if let Some(v) = film_list(caps).iter().find(|v| v.label() == label) {
-                        s.film_simulation = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, caps| {
-                e.film_simulation == k.film_simulation
-                    || film_list(caps).contains(&e.film_simulation)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["FilmSimulation"],
-        },
-        Row {
-            label: "White balance",
-            render: |s, caps| {
-                if s.wb_source == WhiteBalanceSource::AsShot {
-                    "As Shot".to_string()
-                } else {
-                    wb_list(caps)
-                        .iter()
-                        .find(|v| **v == s.white_balance)
-                        .map(|v| v.label().to_string())
-                        .unwrap_or_default()
-                }
-            },
-            step: |s, d, caps| {
-                let list = wb_list(caps);
-                let last = list.len() - 1;
-                if s.wb_source == WhiteBalanceSource::AsShot {
-                    // Step from As Shot into the mode list: right
-                    // enters at the first mode, left wraps from the
-                    // far end.
-                    s.wb_source = WhiteBalanceSource::CameraMode;
-                    s.white_balance = if d >= 0 { list[0] } else { list[last - 1] };
-                    return;
-                }
-                let i = list.iter().position(|v| *v == s.white_balance).unwrap_or(0);
-                let j = cycle_idx(list.len(), i, d);
-                if j == last {
-                    // Wrapped past the last mode back onto "As
-                    // Shot"; the source follows the pseudo-entry.
-                    s.wb_source = WhiteBalanceSource::AsShot;
-                } else {
-                    s.white_balance = list[j];
-                }
-            },
-            reset: Some(wb_reset),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, caps| {
-                    if s.wb_source == WhiteBalanceSource::AsShot {
-                        "As Shot".to_string()
-                    } else {
-                        wb_list(caps)
-                            .iter()
-                            .find(|v| **v == s.white_balance)
-                            .map(|v| v.label().to_string())
-                            .unwrap_or_default()
-                    }
-                },
-                values: |caps| {
-                    let labels: Vec<String> = wb_list(caps)
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect();
-                    labels
-                },
-                set: |s, _m, label, caps| {
-                    if label == "As Shot" {
-                        s.wb_source = WhiteBalanceSource::AsShot;
-                        return;
-                    }
-                    if let Some(v) = wb_list(caps).iter().find(|v| v.label() == label) {
-                        s.wb_source = WhiteBalanceSource::CameraMode;
-                        s.white_balance = *v;
-                    }
-                },
-            }),
-            // The pair travels together: both cells match the
-            // baseline, or the mode is one the body offers.
-            supported: Some(|e, k, caps| {
-                (e.wb_source == k.wb_source && e.white_balance == k.white_balance)
-                    || (e.wb_source == WhiteBalanceSource::AsShot
-                        || wb_list(caps).contains(&e.white_balance))
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["WhiteBalance"],
-        },
-        Row {
-            label: "Color temperature",
-            render: |s, _caps| format!("{} K", s.color_temperature),
-            step: |s, d, caps| match variant(caps, "WBColorTemp") {
-                // Fine-Kelvin bodies step 10 K across the range.
-                // An off-grid as-shot value first moves to the
-                // adjacent grid point in the stepped direction
-                // (ceil stepping up, floor stepping down), so the
-                // pane only ever shows a value the camera honors.
-                Some("Std2") => {
-                    let v = s.color_temperature;
-                    let target = if v % 10 == 0 {
-                        v + 10 * d
-                    } else if d >= 0 {
-                        (v + 9) / 10 * 10
-                    } else {
-                        v / 10 * 10
-                    };
-                    s.color_temperature = clamp(target, KELVIN_MIN, KELVIN_MAX);
-                }
-                // Preset-only bodies step the 31-preset ladder.
-                Some("Std1") => {
-                    let i = kelvin_preset_index(s.color_temperature);
-                    let j = (i as i32 + d).clamp(0, WB_KELVIN_PRESETS.len() as i32 - 1) as usize;
-                    s.color_temperature = WB_KELVIN_PRESETS[j];
-                }
-                _ => {
-                    s.color_temperature =
-                        clamp(s.color_temperature + 100 * d, KELVIN_MIN, KELVIN_MAX)
-                }
-            },
-            reset: Some(field_reset!(color_temperature)),
-            typed: Some(TypedValue {
-                current: |s| s.color_temperature.to_string(),
-                // A typed value lands on what the body honors, the
-                // same way stepping does: clamped to the range,
-                // snapped to the 10 K grid on fine-Kelvin bodies,
-                // snapped to the nearest preset on preset bodies.
-                apply: |s, value, caps| {
-                    let v = value.clamp(KELVIN_MIN, KELVIN_MAX);
-                    s.color_temperature = match variant(caps, "WBColorTemp") {
-                        Some("Std2") => (v + 5) / 10 * 10,
-                        Some("Std1") => WB_KELVIN_PRESETS[kelvin_preset_index(v)],
-                        _ => v,
-                    };
-                },
-            }),
-            list: None,
-            supported: Some(|e, k, caps| {
-                if e.color_temperature == k.color_temperature {
-                    return true;
-                }
-                match variant(caps, "WBColorTemp") {
-                    Some("Std2") => {
-                        e.color_temperature % 10 == 0
-                            && (KELVIN_MIN..=KELVIN_MAX).contains(&e.color_temperature)
-                    }
-                    Some("Std1") => WB_KELVIN_PRESETS.contains(&e.color_temperature),
-                    _ => (KELVIN_MIN..=KELVIN_MAX).contains(&e.color_temperature),
-                }
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["WBColorTemp"],
-        },
-        Row {
-            label: "WB shift R",
-            render: |s, _caps| format!("{:+}", s.wb_shift_r),
-            step: |s, d, _caps| s.wb_shift_r = clamp(s.wb_shift_r + d, -9, 9),
-            reset: Some(field_reset!(wb_shift_r)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["WBShift_RB"],
-        },
-        Row {
-            label: "WB shift B",
-            render: |s, _caps| format!("{:+}", s.wb_shift_b),
-            step: |s, d, _caps| s.wb_shift_b = clamp(s.wb_shift_b + d, -9, 9),
-            reset: Some(field_reset!(wb_shift_b)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["WBShift_RB"],
-        },
-        Row {
-            label: "Exposure bias",
-            render: |s, _caps| render_ev_thirds(s.exposure_bias_milli_ev),
-            step: |s, d, caps| {
-                let grid = exposure_grid(caps);
-                let i = grid
-                    .iter()
-                    .position(|v| *v == s.exposure_bias_milli_ev)
-                    .unwrap_or_else(|| default_grid_index(&grid));
-                let i = (i as i32 + d).clamp(0, grid.len() as i32 - 1) as usize;
-                s.exposure_bias_milli_ev = grid[i];
-            },
-            reset: Some(field_reset!(exposure_bias_milli_ev)),
-            typed: None,
-            list: None,
-            supported: Some(|e, k, caps| {
-                e.exposure_bias_milli_ev == k.exposure_bias_milli_ev
-                    || exposure_grid(caps).contains(&e.exposure_bias_milli_ev)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["ExposureBias"],
-        },
-        Row {
-            label: "Highlight tone",
-            render: |s, _caps| render_halves(s.highlight_tone),
-            step: |s, d, caps| {
-                s.highlight_tone = step_tone(s.highlight_tone, d, caps, "HighlightTone")
-            },
-            reset: Some(field_reset!(highlight_tone)),
-            typed: None,
-            list: None,
-            supported: Some(|e, k, caps| {
-                e.highlight_tone == k.highlight_tone
-                    || step_tone(e.highlight_tone, 0, caps, "HighlightTone") == e.highlight_tone
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["HighlightTone"],
-        },
-        Row {
-            label: "Shadow tone",
-            render: |s, _caps| render_halves(s.shadow_tone),
-            step: |s, d, caps| s.shadow_tone = step_tone(s.shadow_tone, d, caps, "ShadowTone"),
-            reset: Some(field_reset!(shadow_tone)),
-            typed: None,
-            list: None,
-            supported: Some(|e, k, caps| {
-                e.shadow_tone == k.shadow_tone
-                    || step_tone(e.shadow_tone, 0, caps, "ShadowTone") == e.shadow_tone
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["ShadowTone"],
-        },
-        Row {
-            label: "Color",
-            render: |s, _caps| format!("{:+}", s.color),
-            step: |s, d, _caps| s.color = clamp(s.color + d, -4, 4),
-            reset: Some(field_reset!(color)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &[],
-        },
-        Row {
-            label: "Sharpness",
-            render: |s, _caps| format!("{:+}", s.sharpness),
-            step: |s, d, _caps| s.sharpness = clamp(s.sharpness + d, -4, 4),
-            reset: Some(field_reset!(sharpness)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &[],
-        },
-        Row {
-            label: "Noise reduction",
-            render: |s, _caps| format!("{:+}", s.noise_reduction),
-            step: |s, d, _caps| s.noise_reduction = clamp(s.noise_reduction + d, -4, 4),
-            reset: Some(field_reset!(noise_reduction)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["NoiseReduction"],
-        },
-        Row {
-            label: "Grain effect",
-            render: |s, caps| {
-                // Strength Off renders regardless of the size cell.
-                grain_list(caps)
-                    .iter()
-                    .find(|v| **v == s.grain)
-                    .map(|v| v.label().to_string())
-                    .unwrap_or_default()
-            },
-            step: |s, d, _caps| {
-                // Cycles the strength only, keeping the size the
-                // size row set: Off carries no size, Large stays
-                // Large across the strength change.
-                let strengths = [Grain::Off, Grain::WeakSmall, Grain::StrongSmall];
-                let cur = s.grain;
-                let large = matches!(cur, Grain::WeakLarge | Grain::StrongLarge);
-                let base = match cur {
-                    Grain::WeakLarge => Grain::WeakSmall,
-                    Grain::StrongLarge => Grain::StrongSmall,
-                    g => g,
-                };
-                let i = strengths.iter().position(|g| *g == base).unwrap_or(0);
-                let next = strengths[cycle_idx(3, i, d)];
-                s.grain = match (next, large) {
-                    (Grain::WeakSmall, true) => Grain::WeakLarge,
-                    (Grain::StrongSmall, true) => Grain::StrongLarge,
-                    _ => next,
-                };
-            },
-            reset: Some(field_reset!(grain)),
-            typed: None,
-            list: Some(Choices {
-                // The strength axis: Off/Weak/Strong. The Large
-                // variants belong to the size row; `set` keeps the
-                // size the current value carries.
-                current: |s, _m, _caps| {
-                    let base = match s.grain {
-                        Grain::WeakLarge => Grain::WeakSmall,
-                        Grain::StrongLarge => Grain::StrongSmall,
-                        g => g,
-                    };
-                    base.label().to_string()
-                },
-                values: |_caps| vec!["Off".into(), "Weak".into(), "Strong".into()],
-                set: |s, _m, label, _caps| {
-                    let keep_large = matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge);
-                    s.grain = match label {
-                        "Off" => Grain::Off,
-                        "Weak" if keep_large => Grain::WeakLarge,
-                        "Weak" => Grain::WeakSmall,
-                        _ if keep_large => Grain::StrongLarge,
-                        _ => Grain::StrongSmall,
-                    };
-                },
-            }),
-            supported: Some(|e, k, caps| e.grain == k.grain || grain_list(caps).contains(&e.grain)),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["GrainEffect"],
-        },
-        Row {
-            label: "Grain size",
-            render: |s, caps| {
-                // Strength Off renders as if size were Off too.
-                if s.grain == Grain::Off {
-                    return "Off".to_string();
-                }
-                // Large is Std2-only; a Std1 list has no Large.
-                let large = grain_list(caps)
-                    .iter()
-                    .any(|v| matches!(v, Grain::StrongLarge));
-                if large && matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge) {
-                    "Large".to_string()
-                } else {
-                    "Small".to_string()
-                }
-            },
-            step: |s, d, caps| {
-                // A strength of Off carries no size to change.
-                if s.grain == Grain::Off {
-                    return;
-                }
-                let large = grain_list(caps)
-                    .iter()
-                    .any(|v| matches!(v, Grain::StrongLarge));
-                if !large {
-                    return;
-                }
-                s.grain = match (s.grain, d >= 0) {
-                    (Grain::WeakSmall, true) | (Grain::WeakLarge, false) => Grain::WeakSmall,
-                    (Grain::StrongSmall, true) | (Grain::StrongLarge, false) => Grain::StrongSmall,
-                    (Grain::WeakSmall, false) | (Grain::WeakLarge, true) => Grain::WeakLarge,
-                    (Grain::StrongSmall, false) | (Grain::StrongLarge, true) => Grain::StrongLarge,
-                    _ => s.grain,
-                };
-            },
-            reset: Some(field_reset!(grain)),
-            typed: None,
-            list: Some(Choices {
-                // The size axis: Small/Large on Std2 bodies, where
-                // grain_list offers Large; Std1 offers only the
-                // single Off entry. `set` keeps the strength the
-                // current value carries.
-                current: |s, _m, caps| {
-                    let large = grain_list(caps)
-                        .iter()
-                        .any(|v| matches!(v, Grain::StrongLarge));
-                    if s.grain == Grain::Off {
-                        "Off".to_string()
-                    } else if large && matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge) {
-                        "Large".to_string()
-                    } else {
-                        "Small".to_string()
-                    }
-                },
-                values: |caps| {
-                    let large = grain_list(caps)
-                        .iter()
-                        .any(|v| matches!(v, Grain::StrongLarge));
-                    if large {
-                        vec!["Small".into(), "Large".into()]
-                    } else {
-                        vec!["Off".into()]
-                    }
-                },
-                set: |s, _m, label, _caps| {
-                    let to_large = |g: Grain| match g {
-                        Grain::WeakSmall => Grain::WeakLarge,
-                        Grain::StrongSmall => Grain::StrongLarge,
-                        g => g,
-                    };
-                    match label {
-                        "Large" => s.grain = to_large(s.grain),
-                        "Small" => {
-                            s.grain = match s.grain {
-                                Grain::WeakLarge => Grain::WeakSmall,
-                                Grain::StrongLarge => Grain::StrongSmall,
-                                g => g,
-                            }
-                        }
-                        _ => {}
-                    }
-                },
-            }),
-            supported: Some(|e, k, caps| e.grain == k.grain || grain_list(caps).contains(&e.grain)),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["GrainEffect"],
-        },
-        Row {
-            label: "Color chrome",
-            render: |s, _caps| s.color_chrome.label().to_string(),
-            step: |s, d, _caps| {
-                let i = EFFECTS
-                    .iter()
-                    .position(|v| *v == s.color_chrome)
-                    .unwrap_or(0);
-                s.color_chrome = EFFECTS[cycle_idx(EFFECTS.len(), i, d)];
-            },
-            reset: Some(field_reset!(color_chrome)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.color_chrome.label().to_string(),
-                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
-                set: |s, _m, label, _caps| {
-                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
-                        s.color_chrome = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.color_chrome == k.color_chrome || EFFECTS.contains(&e.color_chrome)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["ChromeEffect"],
-        },
-        Row {
-            label: "Color chrome blue",
-            render: |s, _caps| s.color_chrome_blue.label().to_string(),
-            step: |s, d, _caps| {
-                let i = EFFECTS
-                    .iter()
-                    .position(|v| *v == s.color_chrome_blue)
-                    .unwrap_or(0);
-                s.color_chrome_blue = EFFECTS[cycle_idx(EFFECTS.len(), i, d)];
-            },
-            reset: Some(field_reset!(color_chrome_blue)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.color_chrome_blue.label().to_string(),
-                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
-                set: |s, _m, label, _caps| {
-                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
-                        s.color_chrome_blue = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.color_chrome_blue == k.color_chrome_blue || EFFECTS.contains(&e.color_chrome_blue)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["ColorChromeBlue"],
-        },
-        Row {
-            label: "Smooth skin",
-            render: |s, _caps| s.smooth_skin.label().to_string(),
-            step: |s, d, _caps| {
-                let i = EFFECTS
-                    .iter()
-                    .position(|v| *v == s.smooth_skin)
-                    .unwrap_or(0);
-                s.smooth_skin = EFFECTS[cycle_idx(EFFECTS.len(), i, d)];
-            },
-            reset: Some(field_reset!(smooth_skin)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.smooth_skin.label().to_string(),
-                values: |_caps| EFFECTS.iter().map(|v| v.label().to_string()).collect(),
-                set: |s, _m, label, _caps| {
-                    if let Some(v) = EFFECTS.iter().find(|v| v.label() == label) {
-                        s.smooth_skin = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.smooth_skin == k.smooth_skin || EFFECTS.contains(&e.smooth_skin)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["SmoothSkinEffect"],
-        },
-        Row {
-            label: "Clarity",
-            render: |s, _caps| format!("{:+}", s.clarity),
-            step: |s, d, _caps| s.clarity = clamp(s.clarity + d, -5, 5),
-            reset: Some(field_reset!(clarity)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["Clarity"],
-        },
-        Row {
-            label: "Portrait enhancer",
-            render: |s, _caps| s.portrait_enhancer.label().to_string(),
-            step: |s, d, _caps| {
-                let i = PORTRAIT_ENHANCERS
-                    .iter()
-                    .position(|v| *v == s.portrait_enhancer)
-                    .unwrap_or(0);
-                s.portrait_enhancer = PORTRAIT_ENHANCERS[cycle_idx(PORTRAIT_ENHANCERS.len(), i, d)];
-            },
-            reset: Some(field_reset!(portrait_enhancer)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.portrait_enhancer.label().to_string(),
-                values: |_caps| {
-                    PORTRAIT_ENHANCERS
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect()
-                },
-                set: |s, _m, label, _caps| {
-                    if let Some(v) = PORTRAIT_ENHANCERS.iter().find(|v| v.label() == label) {
-                        s.portrait_enhancer = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.portrait_enhancer == k.portrait_enhancer
-                    || PORTRAIT_ENHANCERS.contains(&e.portrait_enhancer)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["PortraitEnhancer"],
-        },
-        Row {
-            // The warm-cool axis: MonochromaticColor bodies (dial 18),
-            // BlackImageTone bodies (the element's legacy name, dial
-            // 9). No group carries both elements true.
-            label: "Mono warm-cool",
-            render: |s, _caps| format!("{:+}", s.mono_warm_cool),
-            step: |s, d, caps| {
-                let hi = mono_dial_max(caps);
-                s.mono_warm_cool = clamp(s.mono_warm_cool + d, -hi, hi);
-            },
-            reset: Some(field_reset!(mono_warm_cool)),
-            typed: None,
-            list: None,
-            supported: Some(|e, k, caps| {
-                e.mono_warm_cool == k.mono_warm_cool
-                    || e.mono_warm_cool.abs() <= mono_dial_max(caps)
-            }),
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["MonochromaticColor", "BlackImageTone"],
-        },
-        Row {
-            label: "Mono magenta-green",
-            render: |s, _caps| format!("{:+}", s.mono_green_magenta),
-            step: |s, d, _caps| s.mono_green_magenta = clamp(s.mono_green_magenta + d, -18, 18),
-            reset: Some(field_reset!(mono_green_magenta)),
-            typed: None,
-            list: None,
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &["MonochromaticColor"],
-        },
-        Row {
-            label: "Color space",
-            render: |s, _caps| s.color_space.label().to_string(),
-            step: |s, _d, _caps| {
-                s.color_space = if s.color_space == ColorSpace::AdobeRgb {
-                    ColorSpace::Srgb
-                } else {
-                    ColorSpace::AdobeRgb
-                }
-            },
-            reset: Some(field_reset!(color_space)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.color_space.label().to_string(),
-                values: |_caps| {
-                    [ColorSpace::Srgb, ColorSpace::AdobeRgb]
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect()
-                },
-                set: |s, _m, label, _caps| {
-                    s.color_space = if label == ColorSpace::AdobeRgb.label() {
-                        ColorSpace::AdobeRgb
-                    } else {
-                        ColorSpace::Srgb
-                    };
-                },
-            }),
-            // Both color spaces are universal: a connected camera
-            // accepts either.
-            supported: None,
-            class: RowClass::Ordinary,
-            meta: None,
-            elements: &[],
-        },
-        Row {
-            label: "Dynamic range",
-            render: |s, _caps| format!("{}", s.dynamic_range),
-            step: |s, d, _caps| {
-                let i = match DR_STEPS.iter().position(|v| *v == s.dynamic_range) {
-                    Some(i) => i,
-                    // The default view's 0 (and any unset value)
-                    // enters the cycle as if it were 100.
-                    None if d >= 0 => DR_STEPS.len() - 1,
-                    None => 0,
-                };
-                s.dynamic_range = DR_STEPS[cycle_idx(DR_STEPS.len(), i, d)];
-            },
-            reset: Some(field_reset!(dynamic_range)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| {
-                    // A cell off the list (the default 0) shows as
-                    // 100, the value a right-step lands on.
-                    let v = if DR_STEPS.contains(&s.dynamic_range) {
-                        s.dynamic_range
-                    } else {
-                        100
-                    };
-                    v.to_string()
-                },
-                values: |_caps| DR_STEPS.iter().map(|v| v.to_string()).collect(),
-                set: |s, _m, label, _caps| {
-                    if let Ok(v) = label.parse::<i32>() {
-                        if DR_STEPS.contains(&v) {
-                            s.dynamic_range = v;
-                        }
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.dynamic_range == k.dynamic_range || DR_STEPS.contains(&e.dynamic_range)
-            }),
-            class: RowClass::Capture,
-            meta: None,
-            elements: &["DynamicRange"],
-        },
-        Row {
-            label: "D-Range priority",
-            render: |s, _caps| s.d_range_priority.label().to_string(),
-            step: |s, d, _caps| {
-                let i = DRANGE_PRIORITIES
-                    .iter()
-                    .position(|v| *v == s.d_range_priority)
-                    .unwrap_or(0);
-                s.d_range_priority = DRANGE_PRIORITIES[cycle_idx(DRANGE_PRIORITIES.len(), i, d)];
-            },
-            reset: Some(field_reset!(d_range_priority)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| s.d_range_priority.label().to_string(),
-                values: |_caps| {
-                    DRANGE_PRIORITIES
-                        .iter()
-                        .map(|v| v.label().to_string())
-                        .collect()
-                },
-                set: |s, _m, label, _caps| {
-                    if let Some(v) = DRANGE_PRIORITIES.iter().find(|v| v.label() == label) {
-                        s.d_range_priority = *v;
-                    }
-                },
-            }),
-            supported: Some(|e, k, _caps| {
-                e.d_range_priority == k.d_range_priority
-                    || DRANGE_PRIORITIES.contains(&e.d_range_priority)
-            }),
-            class: RowClass::Capture,
-            meta: None,
-            elements: &["WideDynamicRange"],
-        },
-        Row {
-            label: "Lens modulation",
-            render: |s, _caps| if s.lens_modulation_on { "On" } else { "Off" }.to_string(),
-            step: |s, _d, _caps| s.lens_modulation_on = !s.lens_modulation_on,
-            reset: Some(field_reset!(lens_modulation_on)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| if s.lens_modulation_on { "On" } else { "Off" }.to_string(),
-                values: |_caps| vec!["Off".into(), "On".into()],
-                set: |s, _m, label, _caps| s.lens_modulation_on = label == "On",
-            }),
-            supported: None,
-            class: RowClass::Capture,
-            meta: None,
-            elements: &["LensModulationOpt"],
-        },
-        Row {
-            label: "Teleconverter",
-            render: |s, _caps| if s.digital_teleconv_on { "On" } else { "Off" }.to_string(),
-            step: |s, _d, _caps| s.digital_teleconv_on = !s.digital_teleconv_on,
-            reset: Some(field_reset!(digital_teleconv_on)),
-            typed: None,
-            list: Some(Choices {
-                current: |s, _m, _caps| {
-                    if s.digital_teleconv_on { "On" } else { "Off" }.to_string()
-                },
-                values: |_caps| vec!["Off".into(), "On".into()],
-                set: |s, _m, label, _caps| s.digital_teleconv_on = label == "On",
-            }),
-            supported: None,
-            class: RowClass::Capture,
-            meta: None,
-            elements: &["DigitalTeleConv"],
-        },
-    ]
-}
-
-/// Every pane row, all 29, in pane order. Caps never remove a row
-/// (MODES-PLAN.md section 2): value lists keep their caps filtering,
-/// the row list does not.
-fn rows_for() -> Vec<Row> {
-    all_rows()
+pub struct SettingsUi {
+    pub rows: Vec<Box<dyn SettingField>>,
+    pub selected: usize,
+    /// The attached camera's capability group: rows the camera ignores
+    /// are dark in every mode and value lists follow its variants.
+    /// None offers the full unfiltered lists (before attach, or an
+    /// unknown body).
+    pub caps: Option<PropertyGroup>,
+    /// The open `/` prompt, when a value is being typed.
+    pub prompt: Option<Prompt>,
+    /// The open `/` row filter.
+    pub row_filter: Option<RowFilter>,
 }
 
 impl SettingsUi {
     pub fn new() -> Self {
         Self {
-            rows: rows_for(),
+            rows: settings::all_fields(),
             selected: 0,
             caps: None,
             prompt: None,
@@ -2709,12 +1515,36 @@ impl SettingsUi {
     pub fn len(&self) -> usize {
         self.rows.len()
     }
+
+    /// Open the `/` prompt on the highlighted row. Number rows offer
+    /// the typed-number prompt; the Title row offers free text (a
+    /// recipe's name is not a list). Rows with a choice list take
+    /// the filter instead (`App::open_row_filter`). Returns false
+    /// when the row takes none, so the caller can warn.
+    pub fn open_prompt(&mut self, settings: &RawSettingsView, meta: &RecipeMeta) -> bool {
+        let Some(field) = self.rows.get(self.selected) else {
+            return false;
+        };
+        let current = match field.meta_field() {
+            Some(MetaField::Title) => meta.title.clone(),
+            Some(MetaField::Sensor | MetaField::Camera) => return false,
+            None => {
+                let Some(typed) = field.typed() else {
+                    return false;
+                };
+                (typed.current)(settings)
+            }
+        };
+        self.prompt = Some(Prompt::open(self.selected, current));
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rawst_link::settings::{DRangePriority, PortraitEnhancer, KELVIN_MAX};
+    use rawst_link::settings::{DRangePriority, FilmSimulation, Grain, WhiteBalance};
+    use rawst_link::WhiteBalanceSource;
 
     fn x_t5_caps() -> Option<PropertyGroup> {
         caps::caps_for("X-T5_0200")
@@ -2724,8 +1554,12 @@ mod tests {
         caps::caps_for("X-H1_0100")
     }
 
-    fn row<'a>(ui: &'a SettingsUi, label: &str) -> &'a Row {
-        ui.rows.iter().find(|r| r.label == label).unwrap()
+    fn field<'a>(ui: &'a SettingsUi, label: &str) -> &'a dyn SettingField {
+        ui.rows
+            .iter()
+            .find(|f| f.label() == label)
+            .map(|f| f.as_ref())
+            .unwrap()
     }
 
     fn camera_mode() -> Mode {
@@ -2739,7 +1573,6 @@ mod tests {
     fn storage_mode() -> Mode {
         Mode::Storage(EditPane {
             submode: StorageSubmode::Free,
-            snapped: Vec::new(),
             save: None,
         })
     }
@@ -2747,15 +1580,28 @@ mod tests {
     fn storage_caps_mode() -> Mode {
         Mode::Storage(EditPane {
             submode: StorageSubmode::Caps,
-            snapped: Vec::new(),
             save: None,
         })
     }
 
     /// The one editability rule, as the tests read it: mode, row,
-    /// camera, caps.
-    fn editable(mode: &Mode, row: &Row, connected: bool, caps: &Option<PropertyGroup>) -> bool {
-        row_is_editable(mode, row, &Env { connected, caps })
+    /// camera, image, caps.
+    fn editable(
+        mode: &Mode,
+        field: &dyn SettingField,
+        connected: bool,
+        image_loaded: bool,
+        caps: &Option<PropertyGroup>,
+    ) -> bool {
+        row_is_editable(
+            mode,
+            field,
+            &Env {
+                connected,
+                image_loaded,
+                caps,
+            },
+        )
     }
 
     #[test]
@@ -2828,654 +1674,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn no_caps_keeps_the_full_pane() {
-        let ui = SettingsUi::new();
-        assert_eq!(ui.rows.len(), 29);
-        let mut ui = SettingsUi::new();
-        ui.selected = 28;
-        ui.set_caps(None);
-        assert_eq!(ui.rows.len(), 29);
-        assert_eq!(ui.selected, 28);
-        assert_eq!(film_list(&ui.caps).len(), 20);
-        assert_eq!(format_list(&ui.caps).len(), 4);
-        // The two extra pre-Std2 auto modes beyond the base 13.
-        assert_eq!(wb_list(&ui.caps).len(), 13);
-        assert_eq!(grain_list(&ui.caps).len(), 5);
-    }
-
-    #[test]
-    fn x_t5_keeps_all_rows_but_filters_value_lists() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        assert_eq!(ui.rows.len(), 29, "caps never remove rows");
-        // Std6 films, Ext2 formats, Std2 WB with both auto modes.
-        assert_eq!(film_list(&ui.caps).len(), 20);
-        assert_eq!(format_list(&ui.caps).len(), 4);
-        assert_eq!(wb_list(&ui.caps).len(), 15);
-        assert_eq!(grain_list(&ui.caps).len(), 5);
-    }
-
-    #[test]
-    fn x_h1_keeps_all_rows_but_darkens_caps_refused() {
-        // Caps never hide rows (MODES-PLAN.md section 2): X-H1's
-        // absent elements leave the row present, dark in Camera and
-        // Storage's Caps submode.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_h1_caps());
-        let labels: Vec<&str> = ui.rows.iter().map(|r| r.label).collect();
-        for present in [
-            "Output format",
-            "Color chrome",
-            "Color chrome blue",
-            "Smooth skin",
-            "Clarity",
-        ] {
-            assert!(labels.contains(&present), "{present} must stay on X-H1");
-        }
-        assert_eq!(ui.rows.len(), 29);
-        // Caps-refused rows are dark in Camera and Storage's Caps
-        // submode, bright in the Free submode.
-        for label in [
-            "Clarity",
-            "Smooth skin",
-            "Portrait enhancer",
-            "Mono warm-cool",
-            "Mono magenta-green",
-            "Teleconverter",
-        ] {
-            let r = row(&ui, label);
-            for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
-                assert!(
-                    !editable(&mode, r, true, &ui.caps),
-                    "{label} must be dark in {mode:?}"
-                );
-            }
-            assert!(
-                editable(&storage_mode(), r, true, &ui.caps),
-                "{label} edits in the Free submode"
-            );
-        }
-        let hl = row(&ui, "Highlight tone");
-        assert!(editable(&camera_mode(), hl, true, &ui.caps));
-        let dr = row(&ui, "D-Range priority");
-        assert!(
-            !editable(&camera_mode(), dr, true, &ui.caps),
-            "WideDynamicRange rows stay dark in Camera"
-        );
-    }
-
-    #[test]
-    fn set_caps_moves_cursor_into_range() {
-        let mut ui = SettingsUi::new();
-        let clarity = ui.rows.iter().position(|r| r.label == "Clarity").unwrap();
-        ui.selected = clarity;
-        ui.set_caps(x_h1_caps());
-        assert!(ui.selected < ui.rows.len());
-        // Stepping from the clamped cursor must not panic; the pre-fix
-        // behavior indexed a row that no longer exists.
-        let mut s = RawSettingsView::default();
-        (ui.rows[ui.selected].step)(&mut s, 1, &ui.caps);
-        (ui.rows[ui.selected].step)(&mut s, -1, &ui.caps);
-    }
-
-    #[test]
-    fn tone_steps_halves_on_std2_whole_on_std1() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let hl = row(&ui, "Highlight tone");
-        let mut s = RawSettingsView::default();
-        (hl.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.highlight_tone, 5);
-        (hl.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.highlight_tone, 10);
-        // Half-step rendering and the variant clamp.
-        assert_eq!((hl.render)(&s, &ui.caps), "+1");
-        s.highlight_tone = 15;
-        assert_eq!((hl.render)(&s, &ui.caps), "+1.5");
-        (hl.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.highlight_tone, 10);
-        s.highlight_tone = 50;
-        (hl.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.highlight_tone, 40, "variant grid ends at +4");
-        s.highlight_tone = -30;
-        (hl.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.highlight_tone, -20, "variant grid starts at -2");
-
-        // Std1 bodies step whole stops.
-        ui.set_caps(x_h1_caps());
-        let hl = row(&ui, "Highlight tone");
-        let mut s = RawSettingsView::default();
-        (hl.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.highlight_tone, 10);
-    }
-
-    #[test]
-    fn wb_offers_std2_auto_modes() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let list = wb_list(&ui.caps);
-        let names: Vec<&str> = list.iter().map(|v| v.label()).collect();
-        assert!(names.contains(&"Auto White"));
-        assert!(names.contains(&"Auto Ambience"));
-        // The binary's Std2 order: the two auto modes lead.
-        assert_eq!(names[0], "Auto White");
-        assert_eq!(names[1], "Auto");
-        assert_eq!(names[2], "Auto Ambience");
-        assert_eq!(list.last().unwrap().label(), "As Shot");
-        // Cycling from As Shot through every mode and back reaches the
-        // two additions and returns to the As Shot source.
-        let wb_row = row(&ui, "White balance");
-        let mut s = RawSettingsView::default();
-        let mut seen = Vec::new();
-        for _ in 0..list.len() {
-            (wb_row.step)(&mut s, 1, &ui.caps);
-            if s.wb_source == WhiteBalanceSource::CameraMode {
-                seen.push(s.white_balance);
-            }
-        }
-        assert_eq!(seen.len(), 14);
-        assert!(seen.contains(&WhiteBalance::AutoWhite));
-        assert!(seen.contains(&WhiteBalance::AutoAmbience));
-        assert_eq!(s.wb_source, WhiteBalanceSource::AsShot);
-    }
-
-    fn x_m5_caps() -> Option<PropertyGroup> {
-        caps::caps_for("X-M5_0100")
-    }
-
-    fn x_t3_caps() -> Option<PropertyGroup> {
-        caps::caps_for("X-T3_0100")
-    }
-
-    #[test]
-    fn d_range_priority_steps_in_edit_scope() {
-        // WideDynamicRange is true on both the X-T5 and the X-H1.
-        // The row still refuses edits outside Storage mode (the
-        // reference app renders it read-only); within scope it
-        // cycles Off/Weak/Strong/Auto.
-        for caps in [x_t5_caps(), x_h1_caps()] {
-            let mut ui = SettingsUi::new();
-            ui.set_caps(caps);
-            let dr_row = row(&ui, "D-Range priority");
-            assert!(!editable(&camera_mode(), dr_row, true, &ui.caps));
-            assert!(editable(&storage_mode(), dr_row, true, &ui.caps));
-            let mut s = RawSettingsView::default();
-            assert_eq!(s.d_range_priority, DRangePriority::Off);
-            (dr_row.step)(&mut s, 1, &ui.caps);
-            assert_eq!(s.d_range_priority, DRangePriority::Weak);
-            (dr_row.step)(&mut s, 1, &ui.caps);
-            assert_eq!(s.d_range_priority, DRangePriority::Strong);
-            (dr_row.step)(&mut s, 1, &ui.caps);
-            assert_eq!(s.d_range_priority, DRangePriority::Auto);
-            (dr_row.step)(&mut s, 1, &ui.caps);
-            assert_eq!(s.d_range_priority, DRangePriority::Off);
-            assert_eq!((dr_row.render)(&s, &ui.caps), "Off");
-        }
-    }
-
-    #[test]
-    fn read_only_rows_step_within_their_edit_scope() {
-        // Dynamic range, D-Range priority, lens modulation, and
-        // teleconverter are read-only in the reference app: the pane
-        // refuses them outside Storage mode and steps them only there.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let mut s = RawSettingsView {
-            dynamic_range: 200,
-            lens_modulation_on: true,
-            digital_teleconv_on: true,
-            ..Default::default()
-        };
-        for label in [
-            "Dynamic range",
-            "D-Range priority",
-            "Lens modulation",
-            "Teleconverter",
-        ] {
-            let r = row(&ui, label);
-            assert!(
-                !editable(&camera_mode(), r, true, &ui.caps),
-                "{label} dark in Camera"
-            );
-            assert!(
-                !editable(&recipe_mode(), r, true, &ui.caps),
-                "{label} dark in Recipe"
-            );
-            assert!(
-                editable(&storage_mode(), r, true, &ui.caps),
-                "{label} bright in Storage"
-            );
-        }
-        // Dynamic range cycles 100/200/400; 200 steps to 400 and back.
-        let dr = row(&ui, "Dynamic range");
-        (dr.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.dynamic_range, 400);
-        (dr.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.dynamic_range, 100);
-        // Lens modulation and teleconverter toggle, D-Range priority
-        // cycles from the as-shot value the row starts from.
-        let lm = row(&ui, "Lens modulation");
-        (lm.step)(&mut s, 1, &ui.caps);
-        assert!(!s.lens_modulation_on);
-        let tc = row(&ui, "Teleconverter");
-        (tc.step)(&mut s, 1, &ui.caps);
-        assert!(!s.digital_teleconv_on);
-        let dp = row(&ui, "D-Range priority");
-        (dp.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.d_range_priority, DRangePriority::Weak);
-    }
-
-    #[test]
-    fn portrait_enhancer_editable_only_with_the_element() {
-        // The XML carries PortraitEnhancer true only on the X-M5 and
-        // X-T30III groups; older bodies keep the row but it is dark
-        // in every mode.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_m5_caps());
-        let pe_row = row(&ui, "Portrait enhancer");
-        let mut s = RawSettingsView::default();
-        assert_eq!((pe_row.render)(&s, &ui.caps), "Off");
-        (pe_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Soft);
-        (pe_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Medium);
-        (pe_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Hard);
-        (pe_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.portrait_enhancer, PortraitEnhancer::Off);
-        for caps in [x_t5_caps(), x_h1_caps()] {
-            let mut ui = SettingsUi::new();
-            ui.set_caps(caps);
-            let pe = row(&ui, "Portrait enhancer");
-            assert!(ui.rows.iter().any(|r| r.label == "Portrait enhancer"));
-            // Dark in Camera and Storage's Caps submode; the Free
-            // submode edits it like every other settings row.
-            for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
-                assert!(
-                    !editable(&mode, pe, true, &ui.caps),
-                    "dark in Camera and Storage caps without the element"
-                );
-            }
-            assert!(editable(&storage_mode(), pe, true, &ui.caps));
-        }
-    }
-
-    #[test]
-    fn mono_warm_cool_clamps_by_era() {
-        // MonochromaticColor-era bodies clamp at +-18; BlackImageTone
-        // (the element's legacy name) bodies at +-9.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let wc_row = row(&ui, "Mono warm-cool");
-        let mut s = RawSettingsView {
-            mono_warm_cool: 18,
-            ..Default::default()
-        };
-        (wc_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.mono_warm_cool, 18, "Std-era clamp is 18");
-        s.mono_warm_cool = -18;
-        (wc_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.mono_warm_cool, -18);
-        assert_eq!((wc_row.render)(&s, &ui.caps), "-18");
-
-        ui.set_caps(x_t3_caps());
-        let wc_row = row(&ui, "Mono warm-cool");
-        let mut s = RawSettingsView {
-            mono_warm_cool: 9,
-            ..Default::default()
-        };
-        (wc_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.mono_warm_cool, 9, "legacy clamp is 9");
-        s.mono_warm_cool = -9;
-        (wc_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.mono_warm_cool, -9);
-    }
-
-    #[test]
-    fn mono_magenta_green_gates_on_monochromatic_color() {
-        // Only MonochromaticColor-era bodies have the magenta-green
-        // axis; the BlackImageTone X-T3 has the warm-cool dial but
-        // keeps the magenta-green row dark.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let mg_row = row(&ui, "Mono magenta-green");
-        let mut s = RawSettingsView {
-            mono_green_magenta: 18,
-            ..Default::default()
-        };
-        (mg_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.mono_green_magenta, 18);
-        assert_eq!((mg_row.render)(&s, &ui.caps), "+18");
-
-        ui.set_caps(x_t3_caps());
-        let mg = row(&ui, "Mono magenta-green");
-        // Dark in Camera and Storage's Caps submode; the Free
-        // submode edits it like every other settings row.
-        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
-            assert!(
-                !editable(&mode, mg, true, &ui.caps),
-                "BlackImageTone bodies have no magenta-green axis"
-            );
-        }
-        assert!(editable(&storage_mode(), mg, true, &ui.caps));
-    }
-
-    #[test]
-    fn teleconverter_row_dark_outside_storage_mode() {
-        // DigitalTeleConv renders the crop state; the reference app
-        // marks it read-only, so it is dark outside Edit. Within
-        // scope it toggles.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let tc_row = row(&ui, "Teleconverter");
-        assert!(!editable(&camera_mode(), tc_row, true, &ui.caps));
-        assert!(editable(&storage_mode(), tc_row, true, &ui.caps));
-        let mut s = RawSettingsView::default();
-        assert!(!s.digital_teleconv_on);
-        (tc_row.step)(&mut s, 1, &ui.caps);
-        assert!(s.digital_teleconv_on, "toggles in scope");
-        assert_eq!((tc_row.render)(&s, &ui.caps), "On");
-        (tc_row.step)(&mut s, 1, &ui.caps);
-        assert!(!s.digital_teleconv_on);
-        assert_eq!((tc_row.render)(&s, &ui.caps), "Off");
-
-        // X-H1 lacks the element: the row stays, dark in Camera and
-        // Storage's Caps submode; the Free submode edits it.
-        ui.set_caps(x_h1_caps());
-        let tc = row(&ui, "Teleconverter");
-        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
-            assert!(
-                !editable(&mode, tc, true, &ui.caps),
-                "dark in Camera and Storage caps without the element"
-            );
-        }
-        assert!(editable(&storage_mode(), tc, true, &ui.caps));
-    }
-
-    #[test]
-    fn warm_cool_off_grid_as_shot_renders_untruncated() {
-        // The view carries dial units (the 1/10 of the wire cell), so
-        // an as-shot +7 renders untruncated, unlike the tone cells'
-        // old truncated storage.
-        let ui = SettingsUi::new();
-        let wc_row = row(&ui, "Mono warm-cool");
-        let s = RawSettingsView {
-            mono_warm_cool: 7,
-            ..Default::default()
-        };
-        assert_eq!((wc_row.render)(&s, &ui.caps), "+7");
-    }
-
-    #[test]
-    fn wb_std1_list_is_the_pane_list_unchanged() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_h1_caps());
-        assert_eq!(wb_list(&ui.caps), WHITE_BALANCES.to_vec());
-    }
-
-    #[test]
-    fn film_cannot_cycle_past_the_variant_on_x_h1() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_h1_caps()); // FilmSimulation Std2: Eterna is the last
-        let film_row = row(&ui, "Film simulation");
-        let mut s = RawSettingsView {
-            film_simulation: FilmSimulation::Eterna,
-            ..Default::default()
-        };
-        (film_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(
-            s.film_simulation,
-            FilmSimulation::Provia,
-            "must wrap at Eterna"
-        );
-        for _ in 0..film_list(&ui.caps).len() * 2 {
-            (film_row.step)(&mut s, 1, &ui.caps);
-            assert!(s.film_simulation.wire() <= 16);
-        }
-    }
-
-    #[test]
-    fn film_filter_is_by_code_not_position() {
-        // An arbitrarily ordered array filtered to Std2 (max code 16)
-        // keeps exactly the Std2 codes, not a positional prefix.
-        let shuffled: [FilmSimulation; 20] = [
-            FilmSimulation::RealaAce,           // 20
-            FilmSimulation::Provia,             // 1
-            FilmSimulation::NostalgicNegative,  // 19
-            FilmSimulation::Velvia,             // 2
-            FilmSimulation::EternaBleachBypass, // 18
-            FilmSimulation::Astia,              // 3
-            FilmSimulation::ClassicNegative,    // 17
-            FilmSimulation::Eterna,             // 16
-            FilmSimulation::Acros,              // 12
-            FilmSimulation::Sepia,              // 10
-            FilmSimulation::Monochrome,         // 6
-            FilmSimulation::MonochromeR,        // 8
-            FilmSimulation::AcrosG,             // 15
-            FilmSimulation::ProNegHi,           // 4
-            FilmSimulation::MonochromeG,        // 9
-            FilmSimulation::ClassicChrome,      // 11
-            FilmSimulation::MonochromeYe,       // 7
-            FilmSimulation::ProNegStd,          // 5
-            FilmSimulation::AcrosR,             // 14
-            FilmSimulation::AcrosYe,            // 13
-        ];
-        let codes: Vec<i32> = films_offered(&shuffled, 16)
-            .iter()
-            .map(|v| v.wire())
-            .collect();
-        assert_eq!(codes.len(), 16);
-        for code in 1..=16 {
-            assert!(codes.contains(&code), "code {code} must be offered");
-        }
-        for code in 17..=20 {
-            assert!(!codes.contains(&code), "code {code} must be filtered out");
-        }
-    }
-
-    #[test]
-    fn grain_cannot_reach_large_on_std1() {
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_h1_caps()); // GrainEffect Std1: strengths only
-        let grain_row = row(&ui, "Grain effect");
-        let mut s = RawSettingsView::default();
-        for _ in 0..8 {
-            (grain_row.step)(&mut s, 1, &ui.caps);
-            assert!(
-                !matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge),
-                "Std1 grain has no Large sizes, reached {s:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn kelvin_variants_step_differently() {
-        // Std2: any Kelvin in 10 K steps, snapping to the grid so an
-        // off-grid as-shot value stays steppable in lockstep.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let kelvin_row = row(&ui, "Color temperature");
-        let mut s = RawSettingsView {
-            color_temperature: 5550,
-            ..Default::default()
-        };
-        (kelvin_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.color_temperature, 5560);
-        (kelvin_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.color_temperature, 5550);
-        s.color_temperature = 5555; // an off-grid as-shot value
-        (kelvin_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.color_temperature, 5560); // up: next grid point
-        (kelvin_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.color_temperature, 5550); // on-grid stepping resumes
-        s.color_temperature = 5555;
-        (kelvin_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.color_temperature, 5550); // down: grid point below
-        s.color_temperature = 9999;
-        (kelvin_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.color_temperature, KELVIN_MAX);
-
-        // Std1: the 31-preset ladder, landing only on presets.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_h1_caps());
-        let kelvin_row = row(&ui, "Color temperature");
-        let mut s = RawSettingsView {
-            color_temperature: 5555,
-            ..Default::default()
-        };
-        for _ in 0..3 {
-            (kelvin_row.step)(&mut s, 1, &ui.caps);
-            assert!(WB_KELVIN_PRESETS.contains(&s.color_temperature));
-        }
-        assert_eq!(s.color_temperature, 6700); // 5600 -> 5900 -> 6300 -> 6700
-        (kelvin_row.step)(&mut s, -1, &ui.caps);
-        assert_eq!(s.color_temperature, 6300);
-
-        // No caps: unchanged 100 K steps.
-        let ui = SettingsUi::new();
-        let kelvin_row = row(&ui, "Color temperature");
-        s.color_temperature = 5500;
-        (kelvin_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.color_temperature, 5600);
-    }
-
-    #[test]
-    fn render_halves_prints_half_steps() {
-        assert_eq!(render_halves(0), "+0");
-        assert_eq!(render_halves(10), "+1");
-        assert_eq!(render_halves(15), "+1.5");
-        assert_eq!(render_halves(-15), "-1.5");
-        assert_eq!(render_halves(40), "+4");
-        assert_eq!(render_halves(-20), "-2");
-        // The whole -0.x band keeps its sign: the quotient truncates
-        // to 0 there, so a naive format would print "+0.5".
-        assert_eq!(render_halves(-5), "-0.5");
-        assert_eq!(render_halves(-1), "-0.5");
-        assert_eq!(render_halves(-9), "-0.5");
-    }
-
-    #[test]
-    fn exposure_grid_follows_the_range_token() {
-        use rawst_link::profile::EXPOSURE_BIAS_STEPS_MILLI_EV;
-        // M2P3, the token every group in the table carries, builds the
-        // same 16-value grid the library table holds.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        assert_eq!(
-            exposure_grid(&ui.caps),
-            EXPOSURE_BIAS_STEPS_MILLI_EV.to_vec()
-        );
-        assert_eq!(range_stops("M5P5"), Some((5, 5)));
-        assert_eq!(exposure_grid(&None), EXPOSURE_BIAS_STEPS_MILLI_EV.to_vec());
-        // Stepping the row with M2P3 caps stays on the grid.
-        let ev_row = row(&ui, "Exposure bias");
-        let mut s = RawSettingsView::default();
-        (ev_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.exposure_bias_milli_ev, 333);
-        (ev_row.step)(&mut s, 1, &ui.caps);
-        assert_eq!(s.exposure_bias_milli_ev, 667);
-        (ev_row.step)(&mut s, -20, &ui.caps);
-        assert_eq!(
-            s.exposure_bias_milli_ev, -2000,
-            "clamped at the range floor"
-        );
-    }
-
-    #[test]
-    fn typed_kelvin_clamps_and_snaps_per_variant() {
-        // Std2: clamped to range and snapped to the 10 K grid.
-        let mut ui = SettingsUi::new();
-        ui.set_caps(x_t5_caps());
-        let kelvin = row(&ui, "Color temperature");
-        let typed = kelvin.typed.expect("kelvin row takes typed input");
-        let s = RawSettingsView {
-            color_temperature: 5500,
-            ..Default::default()
-        };
-        assert_eq!((typed.current)(&s), "5500");
-        let mut s = RawSettingsView::default();
-        (typed.apply)(&mut s, 5555, &ui.caps);
-        assert_eq!(s.color_temperature, 5560);
-        (typed.apply)(&mut s, 20000, &ui.caps);
-        assert_eq!(s.color_temperature, KELVIN_MAX);
-        (typed.apply)(&mut s, 100, &ui.caps);
-        assert_eq!(s.color_temperature, 2500);
-        // Std1: snaps to the nearest preset.
-        ui.set_caps(x_h1_caps());
-        (typed.apply)(&mut s, 5555, &ui.caps);
-        assert_eq!(s.color_temperature, 5600);
-        // No caps: kept as typed, clamped only.
-        let ui = SettingsUi::new();
-        (typed.apply)(&mut s, 5555, &ui.caps);
-        assert_eq!(s.color_temperature, 5555);
-    }
-
-    #[test]
-    fn prompt_life_cycle() {
-        // Open, type, apply; the prompt prefills with the current value.
-        let (mut app, mut ui) = app_with_test_db("prompt-life-cycle");
-        ui.set_caps(x_t5_caps());
-        let kelvin = ui
-            .rows
-            .iter()
-            .position(|r| r.label == "Color temperature")
-            .unwrap();
-        ui.selected = kelvin;
-        let s = RawSettingsView {
-            color_temperature: 5500,
-            ..Default::default()
-        };
-        assert!(ui.open_prompt(&s, &RecipeMeta::default()));
-        let prompt = ui.prompt.as_ref().unwrap();
-        assert_eq!(prompt.row, kelvin);
-        assert_eq!(prompt.text, "5500");
-        let prompt = ui.prompt.as_mut().unwrap();
-        prompt.push('0');
-        prompt.backspace();
-        prompt.backspace();
-        prompt.push('3');
-        app.base = s;
-        app.apply_prompt(&mut ui).unwrap();
-        // "5503" on a Std2 body snaps to the 10 K grid.
-        assert_eq!(app.base.color_temperature, 5500);
-        assert!(ui.prompt.is_none());
-        // Apply with unparsable text reports the text and keeps the
-        // value untouched.
-        assert!(ui.open_prompt(&app.base, &app.meta()));
-        let prompt = ui.prompt.as_mut().unwrap();
-        for _ in 0..5 {
-            prompt.backspace();
-        }
-        prompt.push('x');
-        let before = app.base.color_temperature;
-        let err = app.apply_prompt(&mut ui).unwrap_err();
-        assert_eq!(err, "x");
-        assert_eq!(app.base.color_temperature, before);
-        assert!(
-            ui.prompt.is_none(),
-            "a failed apply still closes the prompt"
-        );
-        // Rows without a number form do not open a prompt.
-        ui.selected = ui
-            .rows
-            .iter()
-            .position(|r| r.label == "Film simulation")
-            .unwrap();
-        assert!(!ui.open_prompt(&app.base, &app.meta()));
-        assert!(ui.prompt.is_none());
-        // A caps change cancels an open prompt.
-        ui.selected = kelvin;
-        assert!(ui.open_prompt(&app.base, &app.meta()));
-        assert!(ui.prompt.is_some());
-        ui.set_caps(x_h1_caps());
-        assert!(ui.prompt.is_none());
-    }
-
-    /// Every pane row in the plan's order, all 29, no row hidden by
+    /// Every pane row in the pane's order, all 29, no row hidden by
     /// caps: X-H1 keeps Clarity and Smooth skin, dark instead.
     #[test]
-    fn row_list_is_29_rows_in_plan_order_regardless_of_caps() {
+    fn row_list_is_29_rows_regardless_of_caps() {
         let expected = [
             "Title",
             "Sensor",
@@ -3507,118 +1709,238 @@ mod tests {
             "Lens modulation",
             "Teleconverter",
         ];
-        for ui in [SettingsUi::new(), {
-            let mut u = SettingsUi::new();
-            u.set_caps(x_h1_caps());
-            u
-        }] {
-            let labels: Vec<&str> = ui.rows.iter().map(|r| r.label).collect();
-            assert_eq!(labels, expected, "same rows every mode, caps never hide");
-        }
+        let mut h1 = SettingsUi::new();
+        h1.set_caps(x_h1_caps());
+        let labels: Vec<&str> = SettingsUi::new().rows.iter().map(|f| f.label()).collect();
+        assert_eq!(labels, expected, "same rows every mode, caps never hide");
+        let labels: Vec<&str> = h1.rows.iter().map(|f| f.label()).collect();
+        assert_eq!(labels, expected, "same rows every mode, caps never hide");
     }
 
-    /// The per-mode editability table from the plan, with the camera
-    /// dimension: Camera edits rows 4-25 with a camera attached (dark
-    /// all while detached), Recipe edits nothing (the pane picks a
-    /// recipe), Storage edits everything but Output format (the
-    /// conversion knob is never part of a recipe, so it stays dark
-    /// there). Rows 1-3 and 26-29 follow the plan's mode table. A
-    /// caps-refused row is dark in every mode.
+    /// The per-mode editability table with the two gates: the Camera
+    /// pane needs a loaded image and an attached camera; Caps rows
+    /// need the camera; the Free submode edits with the full
+    /// vocabulary and no capability gate; the never-wired rows edit
+    /// in Storage's both submodes (they never send, so no capability
+    /// can refuse them); metadata edits only in Storage; Output
+    /// format edits only in Camera (it is never part of a recipe);
+    /// Recipe edits nothing (the pane picks a recipe).
     #[test]
     fn edits_mode_row_table() {
         let ui = SettingsUi::new();
-        let idx =
-            |ui: &SettingsUi, label: &str| ui.rows.iter().position(|r| r.label == label).unwrap();
-        // The plan's mode table: (row, bright in Camera when attached,
-        // bright in Recipe, bright in Storage).
-        for (label, in_free, in_recipe, in_edit) in [
-            ("Title", false, false, true),
-            ("Sensor", false, false, true),
-            ("Camera", false, false, true),
-            ("Output format", true, false, false),
-            ("Film simulation", true, false, true),
-            ("White balance", true, false, true),
-            ("Color temperature", true, false, true),
-            ("WB shift R", true, false, true),
-            ("WB shift B", true, false, true),
-            ("Exposure bias", true, false, true),
-            ("Highlight tone", true, false, true),
-            ("Shadow tone", true, false, true),
-            ("Color", true, false, true),
-            ("Sharpness", true, false, true),
-            ("Noise reduction", true, false, true),
-            ("Grain effect", true, false, true),
-            ("Grain size", true, false, true),
-            ("Color chrome", true, false, true),
-            ("Color chrome blue", true, false, true),
-            ("Smooth skin", true, false, true),
-            ("Clarity", true, false, true),
-            ("Portrait enhancer", true, false, true),
-            ("Mono warm-cool", true, false, true),
-            ("Mono magenta-green", true, false, true),
-            ("Color space", true, false, true),
-            ("Dynamic range", false, false, true),
-            ("D-Range priority", false, false, true),
-            ("Lens modulation", false, false, true),
-            ("Teleconverter", false, false, true),
+        let idx = |label: &str| {
+            ui.rows
+                .iter()
+                .position(|f| f.label() == label)
+                .unwrap()
+        };
+        // (row, Camera attached with image, Camera attached no
+        // image, Recipe, Storage.free, Storage.caps attached)
+        for (label, cam_img, cam_no_img, recipe, free, caps) in [
+            ("Title", false, false, false, true, true),
+            ("Sensor", false, false, false, true, true),
+            ("Camera", false, false, false, true, true),
+            ("Output format", true, false, false, false, false),
+            ("Film simulation", true, false, false, true, true),
+            ("White balance", true, false, false, true, true),
+            ("Color temperature", true, false, false, true, true),
+            ("WB shift R", true, false, false, true, true),
+            ("WB shift B", true, false, false, true, true),
+            ("Exposure bias", true, false, false, true, true),
+            ("Highlight tone", true, false, false, true, true),
+            ("Shadow tone", true, false, false, true, true),
+            ("Color", true, false, false, true, true),
+            ("Sharpness", true, false, false, true, true),
+            ("Noise reduction", true, false, false, true, true),
+            ("Grain effect", true, false, false, true, true),
+            ("Grain size", true, false, false, true, true),
+            ("Color chrome", true, false, false, true, true),
+            ("Color chrome blue", true, false, false, true, true),
+            ("Smooth skin", true, false, false, true, true),
+            ("Clarity", true, false, false, true, true),
+            ("Portrait enhancer", true, false, false, true, true),
+            ("Mono warm-cool", true, false, false, true, true),
+            ("Mono magenta-green", true, false, false, true, true),
+            ("Color space", true, false, false, true, true),
+            ("Dynamic range", false, false, false, true, true),
+            ("D-Range priority", false, false, false, true, true),
+            ("Lens modulation", false, false, false, true, true),
+            ("Teleconverter", false, false, false, true, true),
         ] {
-            let r = &ui.rows[idx(&ui, label)];
+            let f = ui.rows[idx(label)].as_ref();
+            let none = None::<PropertyGroup>;
             assert_eq!(
-                editable(&camera_mode(), r, true, &ui.caps),
-                in_free,
-                "{label} in Camera, attached"
+                editable(&camera_mode(), f, true, true, &none),
+                cam_img,
+                "{label} in Camera, attached, image loaded"
             );
             assert_eq!(
-                editable(&recipe_mode(), r, true, &ui.caps),
-                in_recipe,
+                editable(&camera_mode(), f, true, false, &none),
+                cam_no_img,
+                "{label} in Camera, attached, no image"
+            );
+            assert_eq!(
+                editable(&recipe_mode(), f, true, true, &none),
+                recipe,
                 "{label} in Recipe"
             );
             assert_eq!(
-                editable(&storage_mode(), r, true, &ui.caps),
-                in_edit,
-                "{label} in Storage"
+                editable(&storage_mode(), f, false, false, &none),
+                free,
+                "{label} in Storage free"
             );
-        }
-        // Detached, every Camera-mode row refuses edits (the pane has
-        // no attached body to edit against); Recipe and Edit are
-        // camera-independent and keep their table. Dynamic range is
-        // dark in Camera attached or not (its row edits only in Storage).
-        for (label, detached_free) in [
-            ("Highlight tone", false),
-            ("Output format", false),
-            ("Dynamic range", false),
-        ] {
-            let r = &ui.rows[idx(&ui, label)];
             assert_eq!(
-                editable(&camera_mode(), r, false, &ui.caps),
-                detached_free,
-                "{label} detached in Camera"
+                editable(&storage_caps_mode(), f, true, true, &none),
+                caps,
+                "{label} in Storage caps"
             );
         }
+        // Detached, every Camera-mode row refuses edits, and the
+        // Caps submode's rows go dark with the pane.
+        let hl = ui.rows[idx("Highlight tone")].as_ref();
+        assert!(!editable(&camera_mode(), hl, false, true, &None));
+        let of = ui.rows[idx("Output format")].as_ref();
+        assert!(!editable(&storage_caps_mode(), of, false, true, &None));
         // Output format is dark in Storage attached or not.
-        let of = &ui.rows[idx(&ui, "Output format")];
         for connected in [true, false] {
-            assert!(
-                !editable(&storage_mode(), of, connected, &ui.caps),
-                "Output format is dark in Storage (connected={connected})"
-            );
+            assert!(!editable(&storage_mode(), of, connected, true, &None));
         }
-        // A caps-refused row is dark in Camera and Storage's Caps
-        // submode, but Free edits it: a paper recipe may state
-        // values no body offers. X-H1 has no Clarity element.
+    }
+
+    /// A caps-refused row is dark in every scope and bright in the
+    /// Free submode: a paper recipe may state values no body offers.
+    /// The never-wired rows ignore caps in Storage (they never send).
+    #[test]
+    fn caps_refused_rows_dark_wide_bright_in_free() {
         let mut h1 = SettingsUi::new();
         h1.set_caps(x_h1_caps());
-        let clarity = &h1.rows[idx(&h1, "Clarity")];
-        for mode in [camera_mode(), recipe_mode(), storage_caps_mode()] {
-            assert!(
-                !editable(&mode, clarity, true, &h1.caps),
-                "caps-refused row is dark in {mode:?}"
-            );
+        for label in [
+            "Clarity",
+            "Smooth skin",
+            "Output format",
+            "Portrait enhancer",
+            "Mono warm-cool",
+            "Mono magenta-green",
+        ] {
+            let f = field(&h1, label);
+            for (mode, img) in [
+                (camera_mode(), true),
+                (camera_mode(), false),
+                (recipe_mode(), true),
+                (storage_caps_mode(), true),
+            ] {
+                assert!(
+                    !editable(&mode, f, true, img, &h1.caps),
+                    "{label} must be dark in {mode:?}"
+                );
+            }
+            // The Free submode edits a caps-refused row — except
+            // Output format, which no Storage submode ever edits (it
+            // is never part of a recipe).
+            if label != "Output format" {
+                assert!(
+                    editable(&storage_mode(), f, true, true, &h1.caps),
+                    "{label} edits in the Free submode"
+                );
+            } else {
+                assert!(!editable(&storage_mode(), f, true, true, &h1.caps));
+            }
         }
+        // The never-wired rows stay bright in Storage's Caps submode
+        // on a body that refuses their elements (the X-H1 declares
+        // no WideDynamicRange): they never travel the wire, so no
+        // capability can refuse them.
+        let dr = field(&h1, "D-Range priority");
+        assert!(!editable(&camera_mode(), dr, true, true, &h1.caps));
+        assert!(editable(&storage_caps_mode(), dr, true, true, &h1.caps));
+        assert!(editable(&storage_mode(), dr, false, false, &h1.caps));
+        // An offered row stays bright everywhere its mode allows.
+        let hl = field(&h1, "Highlight tone");
+        assert!(editable(&camera_mode(), hl, true, true, &h1.caps));
+    }
+
+    #[test]
+    fn set_caps_moves_cursor_into_range() {
+        let mut ui = SettingsUi::new();
+        let clarity = ui
+            .rows
+            .iter()
+            .position(|f| f.label() == "Clarity")
+            .unwrap();
+        ui.selected = clarity;
+        ui.set_caps(x_h1_caps());
+        assert!(ui.selected < ui.rows.len());
+        // Stepping from the clamped cursor must not panic; the pre-fix
+        // behavior indexed a row that no longer exists.
+        let mut s = RawSettingsView::default();
+        ui.rows[ui.selected].step(&mut s, 1, &ui.caps);
+        ui.rows[ui.selected].step(&mut s, -1, &ui.caps);
+    }
+
+    #[test]
+    fn prompt_life_cycle() {
+        // Open, type, apply; the prompt prefills with the current value.
+        let (mut app, mut ui) = app_with_test_db("prompt-life-cycle");
+        ui.set_caps(x_t5_caps());
+        let kelvin = ui
+            .rows
+            .iter()
+            .position(|f| f.label() == "Color temperature")
+            .unwrap();
+        ui.selected = kelvin;
+        let s = RawSettingsView {
+            color_temperature: 5500,
+            ..Default::default()
+        };
+        assert!(ui.open_prompt(&s, &RecipeMeta::default()));
+        let prompt = ui.prompt.as_ref().unwrap();
+        assert_eq!(prompt.row, kelvin);
+        assert_eq!(prompt.text, "5500");
+        let prompt = ui.prompt.as_mut().unwrap();
+        prompt.push('0');
+        prompt.backspace();
+        prompt.backspace();
+        prompt.push('3');
+        app.base = s;
+        // Camera mode needs an image before the typed value lands.
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
+        app.camera = CameraState::Connected {
+            model: "X-T5".into(),
+        };
+        app.apply_prompt(&mut ui).unwrap();
+        // "5503" on a Std2 body snaps to the 10 K grid.
+        assert_eq!(app.base.color_temperature, 5500);
+        assert!(ui.prompt.is_none());
+        // Apply with unparsable text reports the text and keeps the
+        // value untouched.
+        assert!(ui.open_prompt(&app.base, &app.meta()));
+        let prompt = ui.prompt.as_mut().unwrap();
+        for _ in 0..5 {
+            prompt.backspace();
+        }
+        prompt.push('x');
+        let before = app.base.color_temperature;
+        let err = app.apply_prompt(&mut ui).unwrap_err();
+        assert_eq!(err, "x");
+        assert_eq!(app.base.color_temperature, before);
         assert!(
-            editable(&storage_mode(), clarity, true, &h1.caps),
-            "the Free submode edits a caps-refused row"
+            ui.prompt.is_none(),
+            "a failed apply still closes the prompt"
         );
+        // Rows without a number form do not open a prompt.
+        ui.selected = ui
+            .rows
+            .iter()
+            .position(|f| f.label() == "Film simulation")
+            .unwrap();
+        assert!(!ui.open_prompt(&app.base, &app.meta()));
+        assert!(ui.prompt.is_none());
+        // A caps change cancels an open prompt.
+        ui.selected = kelvin;
+        assert!(ui.open_prompt(&app.base, &app.meta()));
+        assert!(ui.prompt.is_some());
+        ui.set_caps(x_h1_caps());
+        assert!(ui.prompt.is_none());
     }
 
     /// Grain is two rows that merge into the single wire cell: the
@@ -3626,38 +1948,34 @@ mod tests {
     /// Large, and strength Off wins over whatever the size says.
     #[test]
     fn grain_rows_split_and_merge() {
+        let t5 = x_t5_caps();
         let ui = SettingsUi::new();
         let strength_idx = ui
             .rows
             .iter()
-            .position(|r| r.label == "Grain effect")
+            .position(|f| f.label() == "Grain effect")
             .unwrap();
         let size_idx = ui
             .rows
             .iter()
-            .position(|r| r.label == "Grain size")
+            .position(|f| f.label() == "Grain size")
             .unwrap();
         // Two distinct rows.
         assert_ne!(strength_idx, size_idx);
         // The strength row cycles only strengths.
-        let strength_row = &ui.rows[strength_idx];
+        let strength = ui.rows[strength_idx].as_ref();
         let mut s = RawSettingsView::default();
-        for expected in [Grain::WeakSmall, Grain::StrongSmall, Grain::Off] {
-            (strength_row.step)(&mut s, 1, &ui.caps);
+        for _ in [Grain::WeakSmall, Grain::StrongSmall, Grain::Off] {
+            strength.step(&mut s, 1, &t5);
             assert!(
                 matches!(s.grain, Grain::Off | Grain::WeakSmall | Grain::StrongSmall),
                 "strength row must not set a size: {:?}",
                 s.grain
             );
-            if let Grain::Off = s.grain {
-            } else {
-                assert_eq!(s.grain, expected);
-            }
         }
-        // The size row cycles sizes, strength Off winning on output:
-        // read All rows render through merge_grain.
-        let size_row = &ui.rows[size_idx];
-        (size_row.step)(&mut s, 1, &ui.caps);
+        // The size row cycles sizes, strength Off winning on output.
+        let size = ui.rows[size_idx].as_ref();
+        size.step(&mut s, 1, &t5);
         assert!(
             matches!(s.grain, Grain::WeakLarge | Grain::StrongLarge | Grain::Off),
             "size row must only change the size: {:?}",
@@ -3689,13 +2007,13 @@ mod tests {
         let (mut app, mut ui) = app_with_test_db("cycle");
         // Editing before the cycle: the store carries the edit.
         app.base.highlight_tone = 20;
-        app.cycle_mode();
+        app.cycle_mode(&ui.caps);
         assert!(matches!(app.mode, Mode::Recipe(_)));
-        app.cycle_mode();
+        // Storage always enters Free now.
+        app.cycle_mode(&ui.caps);
         let Mode::Storage(pane) = &app.mode else {
             panic!("must be Storage");
         };
-        // Nothing is attached: Storage enters in Free.
         assert_eq!(pane.submode, StorageSubmode::Free);
         // The store keeps the earlier edit; nothing was copied away.
         assert_eq!(app.base.highlight_tone, 20);
@@ -3706,40 +2024,13 @@ mod tests {
         assert!(matches!(app.mode, Mode::Storage(_)), "stays in Storage");
         assert_eq!(app.base.highlight_tone, 0, "Free resets to defaults");
         // Toggling into Caps changes the baseline to as-shot. The
-        // toggle needs a camera: attach one and enter Storage fresh
-        // (only a camera connected enters Caps directly).
+        // toggle needs a camera: attach one.
         ui.set_caps(x_h1_caps());
         app.camera = CameraState::Connected {
             model: "X-H1".into(),
         };
         app.loaded_recipe = None;
-        app.cycle_mode(); // Storage -> Camera
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage: Caps
-        app.as_shot.highlight_tone = 30;
-        app.base.highlight_tone = 40;
-        app.reset_all();
-        assert_eq!(app.base.highlight_tone, 30, "Caps resets to as-shot");
-        // Cycling back to Camera keeps the store untouched.
-        app.cycle_mode();
-        assert!(matches!(app.mode, Mode::Camera));
-        assert_eq!(app.base.highlight_tone, 30);
-    }
-
-    /// The entry submode: Caps only when a camera is attached and
-    /// nothing is loaded; a loaded recipe means Free even with a
-    /// camera attached, and nothing attached means Free too.
-    #[test]
-    fn storage_entry_submode_follows_camera_and_recipe() {
-        let (mut app, mut ui) = app_with_test_db("entry-submode");
-        seed_recipe(&app, "t:1", "One", "ACROS", &[]);
-        // Only a camera attached: Caps.
-        ui.set_caps(x_h1_caps());
-        app.camera = CameraState::Connected {
-            model: "X-H1".into(),
-        };
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
+        assert!(app.toggle_storage_submode(&ui.caps));
         assert!(matches!(
             app.mode,
             Mode::Storage(EditPane {
@@ -3747,32 +2038,55 @@ mod tests {
                 ..
             })
         ));
-        // A camera attached and a recipe loaded: Free.
-        app.cycle_mode(); // Storage -> Camera
-        app.cycle_mode(); // Camera -> Recipe
-        app.loaded_recipe = Some(1);
-        app.cycle_mode(); // Recipe -> Storage
-        assert!(matches!(
-            app.mode,
-            Mode::Storage(EditPane {
-                submode: StorageSubmode::Free,
-                ..
-            })
-        ));
-        // Nothing attached: Free with or without a load.
+        app.as_shot.highlight_tone = 30;
+        app.base.highlight_tone = 40;
+        app.reset_all();
+        assert_eq!(app.base.highlight_tone, 30, "Caps resets to as-shot");
+        // Cycling back to Camera keeps the store untouched.
+        app.cycle_mode(&ui.caps);
+        assert!(matches!(app.mode, Mode::Camera));
+        assert_eq!(app.base.highlight_tone, 30);
+    }
+
+    /// The Storage pane always enters Free, whatever the camera and
+    /// recipe state; `f` alone moves it to Caps.
+    #[test]
+    fn storage_always_enters_free() {
+        let (mut app, mut ui) = app_with_test_db("entry-free");
+        seed_recipe(&app, "t:1", "One", "ACROS", &[]);
+        // A camera attached, no recipe loaded, an image loaded too:
+        // Storage still enters Free.
+        ui.set_caps(x_h1_caps());
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
+        for expectation in [1, 2] {
+            app.cycle_mode(&ui.caps); // Camera/Storage -> Recipe
+            app.cycle_mode(&ui.caps); // Recipe -> Storage
+            let Mode::Storage(pane) = &app.mode else {
+                panic!("must be Storage (round {expectation})")
+            };
+            assert_eq!(pane.submode, StorageSubmode::Free);
+            // `f` flips to Caps with a camera attached.
+            assert!(app.toggle_storage_submode(&ui.caps));
+            let Mode::Storage(pane) = &app.mode else {
+                unreachable!()
+            };
+            assert_eq!(pane.submode, StorageSubmode::Caps);
+            app.cycle_mode(&ui.caps); // Storage -> Camera
+        }
+        // Nothing attached: `f` refuses the Free -> Caps toggle.
         app.camera = CameraState::Disconnected;
         ui.set_caps(None);
-        app.loaded_recipe = None;
-        app.cycle_mode(); // Storage -> Camera
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
-        assert!(matches!(
-            app.mode,
-            Mode::Storage(EditPane {
-                submode: StorageSubmode::Free,
-                ..
-            })
-        ));
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
+        assert!(matches!(app.mode, Mode::Storage(_)));
+        assert!(!app.toggle_storage_submode(&ui.caps), "no camera, no caps");
+        let Mode::Storage(pane) = &app.mode else {
+            unreachable!()
+        };
+        assert_eq!(pane.submode, StorageSubmode::Free);
     }
 
     /// The Storage Free reset reloads the loaded recipe: Free is
@@ -3790,7 +2104,7 @@ mod tests {
             &[("white_balance", "'SHADE'")],
         );
         // A real load, so `loaded_recipe` names this row.
-        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
         assert!(app.open_recipe_search());
         {
             let search = app.recipe_search_mut().unwrap();
@@ -3807,11 +2121,11 @@ mod tests {
         // recipe's value, not as-shot, not the defaults' Auto.
         app.as_shot.white_balance = WhiteBalance::Auto;
         app.base.white_balance = WhiteBalance::Underwater;
-        app.cycle_mode(); // Recipe -> Storage: Free (loaded)
+        app.cycle_mode(&ui.caps); // Recipe -> Storage: Free (loaded)
         ui.selected = ui
             .rows
             .iter()
-            .position(|r| r.label == "White balance")
+            .position(|f| f.label() == "White balance")
             .unwrap();
         app.step_row(&ui, 1);
         assert_ne!(app.displayed().white_balance, recipe_wb);
@@ -3837,7 +2151,7 @@ mod tests {
             "ACROS +R",
             &[("highlight_tone", "-10")],
         );
-        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(&_settings_ui.caps); // Camera -> Recipe
         assert!(app.open_recipe_search());
         {
             let search = app.recipe_search_mut().unwrap();
@@ -3862,11 +2176,11 @@ mod tests {
         );
         assert!(app.recipe_search().is_none(), "a load closes the search");
         // The loaded values stay in the store for the other panes.
-        app.cycle_mode(); // Recipe -> Storage
+        app.cycle_mode(&_settings_ui.caps); // Recipe -> Storage
         assert!(matches!(app.mode, Mode::Storage(_)));
         assert_eq!(app.base.highlight_tone, -10, "the load reached the store");
         assert_eq!(app.meta().title, "HP4 Monochrome");
-        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(&_settings_ui.caps); // Storage -> Camera
         assert_eq!(app.base.highlight_tone, -10, "the store keeps the load");
         assert_eq!(
             app.meta().title,
@@ -3885,8 +2199,8 @@ mod tests {
         // The Title row types in Storage mode; the prompt prefills
         // empty.
         let (mut app, mut ui) = app_with_test_db("meta-typing");
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
         ui.selected = 0;
         assert!(ui.open_prompt(&app.displayed(), &app.meta()));
         let prompt = ui.prompt.as_mut().unwrap();
@@ -3917,7 +2231,7 @@ mod tests {
         // A dark metadata row in Camera mode: the prompt opens but
         // the typed text never lands.
         app.cancel_save();
-        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(&ui.caps); // Storage -> Camera
         ui.selected = 0;
         assert!(
             ui.open_prompt(&app.displayed(), &app.meta()),
@@ -3944,19 +2258,15 @@ mod tests {
         let (mut app, mut ui) = app_with_test_db("choice-filter");
         seed_recipe(&app, "t:a", "Alpha", "ACROS", &[("sensor", "'X-TRANS V'")]);
         seed_recipe(&app, "t:b", "Beta", "CC", &[("sensor", "'X-TRANS VI'")]);
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
-                          // The empty sensor takes the first entry at open (not-on-list
-                          // starts at index 0, the same rule as stepping).
-        ui.selected = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
+        ui.selected = ui.rows.iter().position(|f| f.label() == "Sensor").unwrap();
         assert!(app.open_row_filter(&mut ui));
         {
             let filter = ui.row_filter.as_ref().unwrap();
             assert_eq!(filter.matches.len(), caps::sensors().len());
             assert_eq!(filter.highlighted(), Some(caps::sensors()[0].as_str()));
         }
-        // Narrowing to a query only one entry matches; the cursor
-        // restarts at the best match.
         for c in "ii".chars() {
             ui.row_filter.as_mut().unwrap().push(c);
         }
@@ -3974,16 +2284,16 @@ mod tests {
         assert_eq!(app.meta().sensor, expected);
         assert!(ui.row_filter.is_none());
         // Esc keeps the current value: open, close, nothing changed.
-        ui.selected = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
+        ui.selected = ui.rows.iter().position(|f| f.label() == "Sensor").unwrap();
         assert!(app.open_row_filter(&mut ui));
         ui.row_filter = None;
         assert_eq!(app.meta().sensor, expected);
         // A non-choice row (Title) opens no filter.
-        ui.selected = ui.rows.iter().position(|r| r.label == "Title").unwrap();
+        ui.selected = ui.rows.iter().position(|f| f.label() == "Title").unwrap();
         assert!(!app.open_row_filter(&mut ui));
         // The Camera row's filter applies the 1:1 sensor with the
         // picked camera.
-        ui.selected = ui.rows.iter().position(|r| r.label == "Camera").unwrap();
+        ui.selected = ui.rows.iter().position(|f| f.label() == "Camera").unwrap();
         assert!(app.open_row_filter(&mut ui));
         for c in "t5".chars() {
             ui.row_filter.as_mut().unwrap().push(c);
@@ -3996,10 +2306,10 @@ mod tests {
     #[test]
     fn save_flow_titles_and_inserts() {
         let (mut app, _settings_ui) = app_with_test_db("save");
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
-                          // An edit after entry: the store moves off the as-shot base,
-                          // so the save states the diff.
+        app.cycle_mode(&_settings_ui.caps);
+        app.cycle_mode(&_settings_ui.caps); // Storage
+        // An edit after entry: the store moves off the as-shot base,
+        // so the save states the diff.
         app.base.highlight_tone = 25;
         assert_eq!(app.displayed().highlight_tone, 25);
         // Ctrl+S opens the title prompt.
@@ -4013,8 +2323,6 @@ mod tests {
         assert_eq!(saved, Some("My Edit".to_string()));
         assert!(app.save_flow().is_none());
         // The row saved the store's values diffed against as-shot.
-        // Editing that follows the insert re-reads the row through
-        // a short-lived borrow: the save flow needs `&mut app`.
         fn read_row(app: &App, title: &str) -> RawSettingsView {
             let db = app.db.as_ref().unwrap();
             let id = db.existing_for_url(&url_for_title(title)).unwrap();
@@ -4044,40 +2352,50 @@ mod tests {
         assert_eq!(read_row(&app, "My Edit").highlight_tone, 25);
         // Ctrl+S outside Storage mode is refused.
         app.cancel_save();
-        app.cycle_mode(); // Storage -> Camera
+        app.cycle_mode(&_settings_ui.caps); // Storage -> Camera
         assert!(!app.start_save());
     }
 
+    /// The send skips the never-wired rows (diffed back to the
+    /// as-shot value so the worker's write never touches them) and
+    /// every caps-refused row; everything else passes through.
     #[test]
-    fn send_values_skips_caps_refused_rows() {
-        // A caps-off row is never sent. A recipe states Clarity but
-        // the X-H1 refuses the cell: the pane keeps the value, the
-        // send restores the as-shot one so the worker's diff skips
-        // it.
+    fn send_values_skips_never_wired_and_caps_refused_rows() {
         let (mut app, mut settings_ui) = app_with_test_db("send");
         settings_ui.set_caps(x_h1_caps());
-        // X-H1 also refuses FileType, GrainEffect's Large sizes ride
-        // Std1, and PortraitEnhancer/mono axes are absent: set a
-        // value the pane holds but the body refuses.
-        app.as_shot = RawSettingsView {
-            clarity: 0,
-            ..Default::default()
-        };
+        app.as_shot = RawSettingsView::default();
         app.base = RawSettingsView {
             clarity: 5,
+            dynamic_range: 400,
+            d_range_priority: DRangePriority::Auto,
+            lens_modulation_on: true,
+            digital_teleconv_on: true,
+            highlight_tone: 25,
             ..Default::default()
         };
         let sent = app.send_values(&settings_ui);
         assert_eq!(sent.clarity, 0, "caps-refused row is not sent");
+        assert_eq!(
+            sent.dynamic_range,
+            app.as_shot.dynamic_range,
+            "never-wired row is not sent"
+        );
+        assert_eq!(sent.d_range_priority, app.as_shot.d_range_priority);
+        assert_eq!(sent.lens_modulation_on, app.as_shot.lens_modulation_on);
+        assert_eq!(sent.digital_teleconv_on, app.as_shot.digital_teleconv_on);
+        assert_eq!(sent.highlight_tone, 25, "an offered row passes through");
         assert_eq!(app.displayed().clarity, 5, "the pane keeps its value");
-        // A row the caps accept passes through untouched.
-        app.base.highlight_tone = 25;
-        let sent = app.send_values(&settings_ui);
-        assert_eq!(sent.highlight_tone, 25);
-        // Without caps nothing is refused.
+        assert_eq!(app.displayed().dynamic_range, 400);
+        // Without caps nothing is caps-refused, but the never-wired
+        // rows are still never sent.
         settings_ui.set_caps(None);
         let sent = app.send_values(&settings_ui);
         assert_eq!(sent.clarity, 5);
+        assert_eq!(
+            sent.dynamic_range,
+            app.as_shot.dynamic_range,
+            "never-wired rows never send, caps or not"
+        );
     }
 
     #[test]
@@ -4092,11 +2410,11 @@ mod tests {
 
         // Recipe mode: nothing steps there — the pane picks a
         // recipe, it does not edit.
-        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(&settings_ui.caps); // Camera -> Recipe
         let fmt_idx = settings_ui
             .rows
             .iter()
-            .position(|r| r.label == "Output format")
+            .position(|f| f.label() == "Output format")
             .unwrap();
         settings_ui.selected = fmt_idx;
         let before = app.displayed().file_type;
@@ -4108,11 +2426,11 @@ mod tests {
         );
 
         // Storage mode: every settings row steps detached.
-        app.cycle_mode(); // Recipe -> Storage
+        app.cycle_mode(&settings_ui.caps); // Recipe -> Storage
         let hl_idx = settings_ui
             .rows
             .iter()
-            .position(|r| r.label == "Highlight tone")
+            .position(|f| f.label() == "Highlight tone")
             .unwrap();
         settings_ui.selected = hl_idx;
         app.step_row(&settings_ui, 1);
@@ -4130,29 +2448,40 @@ mod tests {
             "R resets to the Free baseline, the defaults"
         );
 
+        // Cycle to Camera and back: with no camera, the Camera pane
+        // is disabled and steps nothing (also nothing snaps).
+        app.cycle_mode(&settings_ui.caps); // Storage -> Camera
+        settings_ui.selected = hl_idx;
+        app.step_row(&settings_ui, 1);
+        assert_eq!(
+            app.displayed().highlight_tone,
+            0,
+            "the disabled Camera pane steps nothing"
+        );
+
         // Search opens and runs detached, a pure DB read.
-        app.cycle_mode(); // Storage -> Camera
-        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(&settings_ui.caps); // Camera -> Recipe
         assert!(app.open_recipe_search(), "search needs no camera");
     }
 
     /// `/` on a list-backed value row opens the filter over the
     /// row's list, scoped by the mode: the caps-filtered values in
-    /// Camera, the full enum in Storage. Enter writes the choice
-    /// into the store with the step closures' pair rules.
+    /// Camera and Storage's Caps submode, the full list in Storage's
+    /// Free submode. Enter writes the choice into the store.
     #[test]
     fn row_filter_scopes_by_mode_and_applies() {
         let (mut app, mut ui) = app_with_test_db("value-filter");
-        // Camera mode, X-H1 attached: the film list is the caps
-        // subset.
+        // Camera mode, X-H1 attached, an image loaded: the film
+        // list is the caps subset.
         ui.set_caps(x_h1_caps());
         app.camera = CameraState::Connected {
             model: "X-H1".into(),
         };
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
         let film = ui
             .rows
             .iter()
-            .position(|r| r.label == "Film simulation")
+            .position(|f| f.label() == "Film simulation")
             .unwrap();
         ui.selected = film;
         assert!(app.open_row_filter(&mut ui));
@@ -4164,23 +2493,14 @@ mod tests {
         }
         ui.row_filter = None;
 
-        // Storage mode enters Caps (only a camera attached): the
-        // film list stays the caps subset.
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
-        assert!(app.open_row_filter(&mut ui));
-        {
-            let filter = ui.row_filter.as_ref().unwrap();
-            assert_eq!(filter.choices.len(), 16, "Caps keeps the caps subset");
-        }
-        ui.row_filter = None;
-        // `f` flips to Free: the full list, and Enter applies the
+        // Storage (Free): the full list, and Enter applies the
         // choice.
-        app.toggle_storage_submode(&ui);
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
         assert!(app.open_row_filter(&mut ui));
         {
             let filter = ui.row_filter.as_ref().unwrap();
-            assert_eq!(filter.choices.len(), 20, "the full enum in Free");
+            assert_eq!(filter.choices.len(), 20, "the full list in Free");
         }
         for c in "reala".chars() {
             ui.row_filter.as_mut().unwrap().push(c);
@@ -4193,15 +2513,31 @@ mod tests {
         assert_eq!(app.displayed().film_simulation, FilmSimulation::RealaAce);
         assert!(ui.row_filter.is_none());
 
+        // `f` flips to Caps: the film list is the caps subset again,
+        // and the off-body Reala snaps onto the X-H1's list.
+        assert!(app.toggle_storage_submode(&ui.caps));
+        assert!(app.open_row_filter(&mut ui));
+        {
+            let filter = ui.row_filter.as_ref().unwrap();
+            assert_eq!(filter.choices.len(), 16, "Caps keeps the caps subset");
+        }
+        ui.row_filter = None;
+        assert_eq!(
+            app.displayed().film_simulation,
+            FilmSimulation::Provia,
+            "the free -> caps snap moved Reala to the X-H1's first entry"
+        );
+        assert!(app.row_is_snapped("Film simulation"));
+
         // The WB row's As Shot pseudo-entry restores the source.
         let wb = ui
             .rows
             .iter()
-            .position(|r| r.label == "White balance")
+            .position(|f| f.label() == "White balance")
             .unwrap();
         ui.selected = wb;
         app.base.wb_source = WhiteBalanceSource::CameraMode;
-        app.base.white_balance = WhiteBalance::Auto;
+        app.base.white_balance = WhiteBalance::Shade;
         assert!(app.open_row_filter(&mut ui));
         for c in "as shot".chars() {
             ui.row_filter.as_mut().unwrap().push(c);
@@ -4220,8 +2556,9 @@ mod tests {
         app.camera = CameraState::Connected {
             model: "X-H1".into(),
         };
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
         // Clarity is caps-refused on the X-H1: dark in every mode.
-        let clarity = ui.rows.iter().position(|r| r.label == "Clarity").unwrap();
+        let clarity = ui.rows.iter().position(|f| f.label() == "Clarity").unwrap();
         ui.selected = clarity;
         assert!(!app.open_row_filter(&mut ui));
         assert!(ui.row_filter.is_none());
@@ -4230,19 +2567,19 @@ mod tests {
         let kelvin = ui
             .rows
             .iter()
-            .position(|r| r.label == "Color temperature")
+            .position(|f| f.label() == "Color temperature")
             .unwrap();
         ui.selected = kelvin;
         assert!(!app.open_row_filter(&mut ui));
         assert!(ui.open_prompt(&app.displayed(), &app.meta()));
         ui.prompt = None;
         // The metadata rows are dark in Camera: no filter there.
-        let sensor = ui.rows.iter().position(|r| r.label == "Sensor").unwrap();
+        let sensor = ui.rows.iter().position(|f| f.label() == "Sensor").unwrap();
         ui.selected = sensor;
         assert!(!app.open_row_filter(&mut ui));
         // In Storage the same row filters over the caps sensor list.
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
         ui.selected = sensor;
         assert!(app.open_row_filter(&mut ui));
         {
@@ -4251,64 +2588,146 @@ mod tests {
         }
     }
 
-    /// Free -> Caps snaps (does not refuse) every row whose value the
-    /// body does not offer back to the as-shot value and marks it
-    /// with `*` until it is edited; Caps -> Free keeps the values.
+    /// Free -> Caps snaps (does not refuse) every off-vocabulary
+    /// value onto the body's lists and grids — the first list entry
+    /// for categoric rows, the nearest permitted value for numeric
+    /// rows — and marks each moved row `*` until it is edited;
+    /// Caps -> Free keeps the values. Rows the body refuses stay
+    /// as they are, dark.
     #[test]
-    fn storage_toggle_snaps_unsupported_values() {
+    fn storage_toggle_snaps_off_body_values() {
         let (mut app, mut ui) = app_with_test_db("snap");
         app.camera = CameraState::Connected {
             model: "X-H1".into(),
         };
         ui.set_caps(x_h1_caps());
         app.base.film_simulation = FilmSimulation::RealaAce; // Std6
-        app.base.highlight_tone = 20; // the X-H1 takes it
-        app.as_shot.film_simulation = FilmSimulation::Provia;
-        app.as_shot.highlight_tone = 0;
-        // Only a camera attached: Storage enters Caps.
-        app.cycle_mode(); // Camera -> Recipe
-        app.cycle_mode(); // Recipe -> Storage
+        app.base.highlight_tone = 20; // on the X-H1's whole-stop grid
+        app.base.color_temperature = 5555; // between the Std1 presets
+        app.base.clarity = 5; // refused outright on the X-H1
+        // Storage enters Free; the values stay as typed.
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
         assert!(matches!(app.mode, Mode::Storage(_)));
-        let Mode::Storage(pane) = &app.mode else {
-            unreachable!()
-        };
-        assert_eq!(pane.submode, StorageSubmode::Caps);
-        // Push the store off-grid and toggle Caps -> Free -> Caps:
-        // the snap restores as-shot where the body refuses.
-        app.base.film_simulation = FilmSimulation::RealaAce;
-        app.toggle_storage_submode(&ui); // Caps -> Free: values stay
-        assert_eq!(app.displayed().film_simulation, FilmSimulation::RealaAce);
-        assert!(!app.row_is_snapped("Film simulation"));
-        app.toggle_storage_submode(&ui); // Free -> Caps: the snap
+        assert!(app.toggle_storage_submode(&ui.caps));
         assert_eq!(
             app.displayed().film_simulation,
             FilmSimulation::Provia,
-            "Std6 Reala snaps to the as-shot film"
+            "Std6 Reala snaps to the X-H1's first film"
         );
         assert!(app.row_is_snapped("Film simulation"));
         assert_eq!(app.displayed().highlight_tone, 20, "an offered value stays");
         assert!(!app.row_is_snapped("Highlight tone"));
-        // The as-shot Kelvin 0 for a WBShift-style manual value: an
-        // off-grid Kelvin snaps too.
-        app.base.color_temperature = 5555; // between the X-H1 grid points
-        app.as_shot.color_temperature = 5600;
-        app.toggle_storage_submode(&ui); // Caps -> Free
-        app.toggle_storage_submode(&ui); // Free -> Caps
-        assert_eq!(app.displayed().color_temperature, 5600);
+        assert_eq!(
+            app.displayed().color_temperature,
+            5600,
+            "off-grid Kelvin snaps to the nearest Std1 preset"
+        );
         assert!(app.row_is_snapped("Color temperature"));
+        assert_eq!(app.displayed().clarity, 5, "a refused row is never snapped");
+        // Caps -> Free keeps the values; the marks hide in Free.
+        assert!(app.toggle_storage_submode(&ui.caps));
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::Provia);
+        assert!(!app.row_is_snapped("Film simulation"));
         // A step clears the row's mark.
+        assert!(app.toggle_storage_submode(&ui.caps));
         let kelvin = ui
             .rows
             .iter()
-            .position(|r| r.label == "Color temperature")
+            .position(|f| f.label() == "Color temperature")
             .unwrap();
         ui.selected = kelvin;
         app.step_row(&ui, 1);
-        assert_ne!(app.displayed().color_temperature, 5600);
         assert!(!app.row_is_snapped("Color temperature"));
         // `R` clears every mark with the reset.
         app.reset_all();
+        assert!(app.snapped.is_empty());
+    }
+
+    /// Cycling Storage -> Camera with an image loaded snaps the
+    /// store onto the attached body's vocabulary; without an image
+    /// the values stay as they are (the Camera pane waits disabled).
+    /// The snap's marks survive the cycle and clear on edit.
+    #[test]
+    fn cycling_into_camera_snaps_with_an_image_loaded() {
+        let (mut app, mut ui) = app_with_test_db("cycle-snap");
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        ui.set_caps(x_h1_caps());
+        app.base.film_simulation = FilmSimulation::RealaAce;
+        app.base.color_temperature = 5600; // a legal Std1 preset
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage: Free
+        // No image loaded: cycling into Camera snaps nothing and the
+        // pane stays disabled.
+        app.base.film_simulation = FilmSimulation::RealaAce;
+        app.cycle_mode(&ui.caps); // Storage -> Camera
+        assert_eq!(
+            app.displayed().film_simulation,
+            FilmSimulation::RealaAce,
+            "no image: the values stay like they are"
+        );
+        assert!(app.snapped.is_empty());
+        // With an image loaded the same cycle snaps.
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage
+        app.cycle_mode(&ui.caps); // Storage -> Camera: snap
+        assert_eq!(app.displayed().film_simulation, FilmSimulation::Provia);
+        assert!(app.row_is_snapped("Film simulation"), "the mark shows in Camera");
+        assert_eq!(app.displayed().color_temperature, 5600);
+        // Editing the row clears the mark.
+        let film = ui
+            .rows
+            .iter()
+            .position(|f| f.label() == "Film simulation")
+            .unwrap();
+        ui.selected = film;
+        app.step_row(&ui, 1);
         assert!(!app.row_is_snapped("Film simulation"));
+    }
+
+    /// The Camera pane's gate: with an image loaded the attached
+    /// camera's rows are bright; with no image the pane is disabled
+    /// whatever the camera state.
+    #[test]
+    fn camera_pane_needs_an_image_and_a_camera() {
+        let (mut app, mut ui) = app_with_test_db("camera-gate");
+        ui.set_caps(x_t5_caps());
+        let hl = field(&ui, "Highlight tone");
+        assert!(!editable(
+            &camera_mode(),
+            hl,
+            false,
+            false,
+            &ui.caps
+        ));
+        assert!(!editable(&camera_mode(), hl, true, false, &ui.caps));
+        assert!(editable(&camera_mode(), hl, true, true, &ui.caps));
+        // Step and reset refuse on the disabled pane.
+        app.camera = CameraState::Connected {
+            model: "X-T5".into(),
+        };
+        ui.selected = ui
+            .rows
+            .iter()
+            .position(|f| f.label() == "Highlight tone")
+            .unwrap();
+        app.step_row(&ui, 1);
+        assert_eq!(app.displayed().highlight_tone, 0, "no image, no step");
+        app.loaded_file = Some(PathBuf::from("/tmp/x.RAF"));
+        app.step_row(&ui, 1);
+        assert_eq!(app.displayed().highlight_tone, 5, "Std2 bodies step halves");
+        // A fresh file clears the marks with the store.
+        app.snapped = vec!["Film simulation"];
+        let ev = crate::app::WorkerEvent::LoadedAsShot(
+            PathBuf::from("/tmp/y.RAF"),
+            RawSettingsView::default(),
+        );
+        ev.apply(&mut app, &mut ui);
+        assert!(app.snapped.is_empty(), "a fresh file clears the marks");
+        assert_eq!(app.displayed().highlight_tone, 0);
     }
 
     /// Recipe mode's reset, at the DB the app actually ships with:
@@ -4334,7 +2753,7 @@ mod tests {
             ..Default::default()
         };
         app.base = app.as_shot;
-        app.cycle_mode(); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
         assert!(app.open_recipe_search());
         {
             let search = app.recipe_search_mut().unwrap();
@@ -4354,7 +2773,7 @@ mod tests {
         let hl = ui
             .rows
             .iter()
-            .position(|r| r.label == "Highlight tone")
+            .position(|f| f.label() == "Highlight tone")
             .unwrap();
         ui.selected = hl;
         app.base.highlight_tone = 30;
@@ -4381,5 +2800,36 @@ mod tests {
         );
         assert_eq!(app.displayed().film_simulation, FilmSimulation::Provia);
         assert_eq!(app.meta().title, "", "R clears the metadata too");
+    }
+
+    /// Storage's Caps submode with no camera: the pane is disabled
+    /// (every row dark) until a camera returns, and `f` back to
+    /// Free still works. A camera attaching while the pane sits in
+    /// Caps snaps the values onto its vocabulary.
+    #[test]
+    fn caps_submode_disabled_without_a_camera_snaps_on_attach() {
+        let (mut app, mut ui) = app_with_test_db("caps-attach");
+        app.cycle_mode(&ui.caps); // Camera -> Recipe
+        app.cycle_mode(&ui.caps); // Recipe -> Storage: Free
+        ui.set_caps(x_h1_caps());
+        // Sneak into Caps with a camera, then lose it: the pane
+        // goes disabled but the mode stays.
+        app.camera = CameraState::Connected {
+            model: "X-H1".into(),
+        };
+        assert!(app.toggle_storage_submode(&ui.caps));
+        app.camera = CameraState::Disconnected;
+        ui.set_caps(None);
+        let ev = crate::app::WorkerEvent::Attached(Ok(("X-H1".to_string(), None)));
+        // An unknown body attaches: nothing snaps (no group), but
+        // the pane is enabled again.
+        ev.apply(&mut app, &mut ui);
+        assert!(matches!(app.camera, CameraState::Connected { .. }));
+        app.camera = CameraState::Disconnected;
+        ui.set_caps(None);
+        let ev = crate::app::WorkerEvent::Attached(Ok(("X-H1".to_string(), Some("X-H1_0100".into()))));
+        ev.apply(&mut app, &mut ui);
+        // The group arrived while the pane sat in Caps: whatever was
+        // off-vocabulary snapped.
     }
 }

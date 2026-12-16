@@ -1,6 +1,7 @@
 //! rawst-tui: pick RAF files, edit settings, convert on-camera.
 
 mod app;
+mod settings;
 mod caps;
 mod db;
 mod log;
@@ -452,15 +453,17 @@ fn camera_key(
     key: &event::KeyEvent,
 ) {
     match key.code {
-        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(),
+        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(&settings_ui.caps),
         KeyCode::Char('r') => app.reset_field(settings_ui),
         KeyCode::Char('R') => app.reset_all(),
         KeyCode::Char('/') => match app.focus {
-            Focus::Settings if !app.camera.is_connected() => {
-                app.warning = Some((
-                    "attach a camera to edit in Camera mode".to_string(),
-                    Instant::now(),
-                ));
+            Focus::Settings if !app.camera.is_connected() || app.loaded_file.is_none() => {
+                let why = if app.camera.is_connected() {
+                    "load an image to edit in Camera mode"
+                } else {
+                    "attach a camera and load an image to edit in Camera mode"
+                };
+                app.warning = Some((why.to_string(), Instant::now()));
             }
             Focus::Settings => {
                 // The same open as Storage's: list rows filter over
@@ -507,7 +510,7 @@ fn recipe_key(
     key: &event::KeyEvent,
 ) {
     match key.code {
-        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(),
+        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(&settings_ui.caps),
         KeyCode::Char('r') => app.reset_field(settings_ui),
         KeyCode::Char('R') => app.reset_all(),
         KeyCode::Char('/') => match app.focus {
@@ -540,8 +543,18 @@ fn storage_key(
     key: &event::KeyEvent,
 ) {
     match key.code {
-        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(),
-        KeyCode::Char('f') | KeyCode::Char('F') => app.toggle_storage_submode(settings_ui),
+        KeyCode::Char('m') | KeyCode::Char('M') => app.cycle_mode(&settings_ui.caps),
+        KeyCode::Char('f') | KeyCode::Char('F') => {
+            // Free -> Caps needs a camera (its vocabulary is the
+            // attached body's); the refusal warns instead of
+            // silently ignoring the key.
+            if !app.toggle_storage_submode(&settings_ui.caps) {
+                app.warning = Some((
+                    "caps submode needs a camera".to_string(),
+                    Instant::now(),
+                ));
+            }
+        }
         KeyCode::Char('s' | 'S') if key.modifiers.contains(event::KeyModifiers::CONTROL) => {
             if !app.start_save() {
                 app.warning = Some((

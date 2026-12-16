@@ -141,7 +141,7 @@ fn draw_row_filter(settings_ui: &mut SettingsUi, f: &mut Frame, screen: Rect) {
     let row_label = settings_ui
         .rows
         .get(filter.row)
-        .map(|r| r.label)
+        .map(|r| r.label())
         .unwrap_or("choices");
     let block = Block::default()
         .borders(Borders::ALL)
@@ -355,33 +355,33 @@ fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, are
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let value = match row.meta {
-                Some(field) => match field {
-                    crate::app::MetaField::Title => meta.title.clone(),
-                    crate::app::MetaField::Sensor => meta.sensor.clone(),
-                    crate::app::MetaField::Camera => meta.camera.clone(),
-                },
-                None => (row.render)(&displayed, &settings_ui.caps),
+            let value = match row.meta_field() {
+                Some(crate::app::MetaField::Title) => meta.title.clone(),
+                Some(crate::app::MetaField::Sensor) => meta.sensor.clone(),
+                Some(crate::app::MetaField::Camera) => meta.camera.clone(),
+                None => row.render(&displayed, &settings_ui.caps),
             };
-            // A `*` marks a row the Free -> Caps snap moved to the
-            // as-shot value; editing the row clears it.
+            // A `*` marks a row a snap moved onto the attached
+            // body's vocabulary; editing the row clears it.
             let marker = if app.focus == Focus::Settings && i == settings_ui.selected {
                 "> "
             } else {
                 "  "
             };
-            let snapped = if app.row_is_snapped(row.label) {
+            let label = row.label();
+            let snapped = if app.row_is_snapped(label) {
                 "*"
             } else {
                 ""
             };
-            let text = format!("{marker}{:<20} {}{snapped}", row.label, value);
+            let text = format!("{marker}{:<20} {}{snapped}", label, value);
             // Dark means one thing: the one editability rule refuses
-            // the row in this mode — a Camera row without a session,
-            // a caps-refused row in every mode, a metadata row
-            // outside Storage, or Output format in Storage (never
-            // part of a recipe).
-            let style = if app::row_is_editable(&app.mode, row, &env) {
+            // the row in this mode — the pane is disabled (Camera
+            // without a session or a loaded image, Storage's Caps
+            // submode without a camera), a caps-refused row in a
+            // caps-scoped mode, a metadata row outside Storage, or
+            // Output format in Storage (never part of a recipe).
+            let style = if app::row_is_editable(&app.mode, row.as_ref(), &env) {
                 Style::default()
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -391,23 +391,28 @@ fn draw_settings(app: &mut App, settings_ui: &mut SettingsUi, f: &mut Frame, are
         .collect();
 
     let mode = mode_label(&app.mode);
-    // Camera mode needs the camera (its rows are the attached body's
-    // as-shot display); Recipe and Storage work detached, so Detached
-    // only names the subset of Camera behavior that waits for attach.
-    let title = if connected {
+    // The title names the state the pane waits for: Camera needs a
+    // loaded image and an attached camera; Storage's Caps submode
+    // needs the camera; Recipe and Storage free work detached.
+    let pane_open = app::pane_enabled(&app.mode, &env);
+    let title = if pane_open {
         format!(" Settings ({mode} mode, Left/Right to change) ")
-    } else if matches!(app.mode, app::Mode::Camera) {
-        format!(" Settings ({mode} mode, attach a camera to edit) ")
     } else {
-        format!(" Settings ({mode} mode) ")
+        match &app.mode {
+            app::Mode::Camera => {
+                if connected {
+                    format!(" Settings ({mode} mode, load an image to edit) ")
+                } else {
+                    format!(" Settings ({mode} mode, attach a camera and load an image) ")
+                }
+            }
+            _ => format!(" Settings ({mode} mode, attach a camera to edit) "),
+        }
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)
         .border_style(pane_border(app, Focus::Settings));
-    // Rows that refuse edits in this mode render dark; the detached
-    // dimming no longer applies, because Recipe and Storage are
-    // camera-independent.
     let para = Paragraph::new(lines).block(block);
     f.render_widget(para, area);
     app.settings_area = Some(area);
@@ -460,7 +465,7 @@ fn draw_status(app: &App, settings_ui: &SettingsUi, f: &mut Frame, area: Rect) {
         let label = settings_ui
             .rows
             .get(prompt.row)
-            .map(|r| r.label)
+            .map(|r| r.label())
             .unwrap_or("value");
         let span = format!(" {}: {}▏(Enter: apply, Esc: cancel) ", label, prompt.text);
         let para = Paragraph::new(span).style(Style::default().fg(Color::Yellow));
