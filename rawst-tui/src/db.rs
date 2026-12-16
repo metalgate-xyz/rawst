@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use rawst_link::profile::RawSettingsView;
+pub use rawst_link::settings::RecipeMeta;
 use rawst_link::settings::{
     ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, PortraitEnhancer, WhiteBalance,
 };
@@ -39,14 +40,6 @@ pub struct RecipeHit {
     pub white_balance: String,
 }
 
-/// Recipe metadata: the three identity-adjacent TEXT columns the pane
-/// shows in its first rows.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecipeMeta {
-    pub title: String,
-    pub camera: String,
-    pub sensor: String,
-}
 
 /// One loaded recipe: identity, metadata, and the settings decoded from
 /// the columns. The overlay is sparse: columns the recipe does not set

@@ -6,10 +6,11 @@ use std::time::Instant;
 use image::DynamicImage;
 use rawst_link::profile::RawSettingsView;
 
-use crate::caps::{self, PropertyGroup};
-use crate::settings::{self, is_never_wired, stepped_choice};
+use rawst_link::settings::{self, FieldClass, SettingField};
+use rawst_link::settings::caps::{self, PropertyGroup};
+use rawst_link::settings::{is_never_wired, stepped_choice};
 
-pub use crate::settings::{FieldClass, MetaField, SettingField};
+pub use rawst_link::settings::MetaField;
 #[cfg(test)]
 use crate::db::url_for_title;
 

@@ -1,6 +1,26 @@
-//! Camera settings enums shared by the typed profile view and the TUI.
-//! Every value here is the camera's own wire encoding, not an API-local
-//! scheme.
+//! Camera settings: the wire enums with their encoding, plus the
+//! field registry (`fields`) and the capability table (`caps`)
+//! shared by every client. Every value here is the camera's own
+//! wire encoding, not an API-local scheme.
+
+pub mod caps;
+pub mod fields;
+
+pub use caps::{cameras, caps_for, sensor_of, sensors, Element, PropertyGroup};
+pub use fields::{
+    all_fields, field_offered, is_never_wired, snap_view, stepped_choice, ChoiceHooks,
+    CategoricValue, FieldClass, Gate, MetaField, NumericValue, SettingField, TypedHooks,
+};
+
+/// Recipe identity shown beside the values: the three identity-adjacent
+/// TEXT columns every storage UI carries (title, camera model, sensor
+/// generation). The registry's metadata rows render from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeMeta {
+    pub title: String,
+    pub camera: String,
+    pub sensor: String,
+}
 
 /// Output container the conversion requests (profile cell 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,66 +165,11 @@ pub const WB_KELVIN_PRESETS: [i32; 31] = [
     4200, 4300, 4500, 4800, 5000, 5300, 5600, 5900, 6300, 6700, 7100, 7700, 8300, 9100, 10000,
 ];
 
-/// Camera models whose Temperature white balance accepts any value in
-/// range in 10 K steps; every other model (and an unknown one) gets the
-/// presets, which all bodies honor. GFX100 is firmware-dependent
-/// (free-Kelvin from firmware 3) and lands here anyway: a firmware 1/2
-/// body without capability data gets 10 K rounding instead of preset
-/// snapping.
-const ANY_KELVIN_MODELS: [&str; 21] = [
-    "GFX100",
-    "GFX100II",
-    "GFX100RF",
-    "GFX100S",
-    "GFX100SII",
-    "GFX50SII",
-    "XE4",
-    "XE5",
-    "XH2",
-    "XH2S",
-    "XM5",
-    "XPRO3",
-    "XS10",
-    "XS20",
-    "XT30II",
-    "XT30III",
-    "XT4",
-    "XT5",
-    "XT50",
-    "X100V",
-    "X100VI",
-];
-
 /// Kelvin range every observed body accepts.
 pub const KELVIN_MIN: i32 = 2500;
 pub const KELVIN_MAX: i32 = 10000;
 
-/// Nearest preset the body honors, for models on the preset list.
-fn nearest_kelvin_preset(value: i32) -> i32 {
-    WB_KELVIN_PRESETS
-        .iter()
-        .copied()
-        .min_by_key(|p| (p - value).abs())
-        .unwrap_or(KELVIN_MIN)
-}
-
-/// Model name in normalized form: uppercase, hyphens and spaces removed
-/// ("X-T30 II" and "XT30II" are the same model).
-fn normalize_model(model: &str) -> String {
-    model.to_uppercase().replace(['-', ' '], "")
-}
-
-/// Kelvin value the named body actually honors for a requested one:
-/// fine-10K-step models round to the nearest 10; all others snap to the
-/// nearest preset. Unknown models get the presets, which every body
-/// honors.
-pub fn kelvin_for_model(value: i32, model: &str) -> i32 {
-    let value = value.clamp(KELVIN_MIN, KELVIN_MAX);
-    if ANY_KELVIN_MODELS.contains(&normalize_model(model).as_str()) {
-        return (value + 5) / 10 * 10;
-    }
-    nearest_kelvin_preset(value)
-}
+pub use fields::{exposure_bias_for_wire, kelvin_for_model};
 
 /// Film simulation (profile cell 8), same values as bank property 0xD192.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

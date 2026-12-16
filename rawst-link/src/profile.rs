@@ -441,33 +441,6 @@ pub enum WhiteBalanceSource {
     CameraMode,
 }
 
-/// The exposure-bias cell's legal values, in milli-EV: the 1/3-EV grid
-/// up to the -2..+3 EV range, measured on hardware (probe-out/expo,
-/// 2025): on-grid values render at their face value, off-grid values
-/// are accepted on the wire but silently ignored at render time.
-pub const EXPOSURE_BIAS_STEPS_MILLI_EV: [i32; 16] = [
-    -2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000, 2333, 2667, 3000,
-];
-
-/// The dynamic-range cell's possible values, in wire units:
-/// 100, 200, and 400 (%). The TUI steps through these; the cell is
-/// a shot setting rawst displays but never writes.
-pub const DYNAMIC_RANGE_STEPS: [i32; 3] = [100, 200, 400];
-
-/// Validate an exposure-bias request against the render grid: the
-/// value is either written as-is or rejected, never silently ignored
-/// by the camera as an off-grid request would be.
-pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32> {
-    if EXPOSURE_BIAS_STEPS_MILLI_EV.contains(&milli_ev) {
-        Ok(milli_ev)
-    } else {
-        Err(Error::UnsupportedValue {
-            field: "exposure_bias_milli_ev",
-            value: milli_ev as i64,
-        })
-    }
-}
-
 /// Write the cells where `new` differs from `base` into `profile`,
 /// leaving every other byte untouched. The shooting-condition,
 /// image-size, image-quality, and dynamic-range cells are never
@@ -489,7 +462,7 @@ pub fn apply_settings(
         set(
             profile,
             CELL_EXPOSURE_BIAS,
-            exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
+            crate::settings::fields::exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
         )?;
     }
     if new.d_range_priority != base.d_range_priority {
@@ -525,7 +498,7 @@ pub fn apply_settings(
         set(profile, CELL_WB_SHIFT_B, new.wb_shift_b.clamp(-9, 9))?;
     }
     if new.color_temperature != base.color_temperature {
-        let honored = crate::settings::kelvin_for_model(new.color_temperature, model);
+        let honored = crate::settings::fields::kelvin_for_model(new.color_temperature, model);
         set(profile, CELL_WB_COLOR_TEMP, honored)?;
     }
     if new.highlight_tone != base.highlight_tone {

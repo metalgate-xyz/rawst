@@ -1,8 +1,6 @@
 //! rawst-tui: pick RAF files, edit settings, convert on-camera.
 
 mod app;
-mod settings;
-mod caps;
 mod db;
 mod log;
 mod preview;

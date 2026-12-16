@@ -1,25 +1,95 @@
-//! The settings pane's one field registry: every row the pane shows,
-//! its class, its value list or numeric grid, its stepping and typed
+//! The settings field registry: every field a settings UI shows, its
+//! class, its value list or numeric grid, its stepping and typed
 //! input rules, and the snap that moves a value onto the attached
-//! body's vocabulary. The mode machine (app.rs) decides when a row is
-//! editable; this module says what the row is and how its value
-//! moves. Nothing else in the crate declares a settings value list
-//! or grid.
+//! body's vocabulary. The registry is the camera's data model, not a
+//! UI's: any client (a TUI, a GUI, a probe) reads the same lists,
+//! grids, gates, and snap targets instead of reinventing them. The
+//! client's mode machine decides when a field is editable; this
+//! module says what the field is and how its value moves.
 
-use rawst_link::profile::{RawSettingsView, EXPOSURE_BIAS_STEPS_MILLI_EV};
-use rawst_link::settings::{
-    ColorSpace, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer, WhiteBalance,
-    DRANGE_PRIORITIES, EFFECTS, FILM_SIMULATIONS, GRAIN_EFFECTS, KELVIN_MAX, KELVIN_MIN,
-    OUTPUT_FORMATS, PORTRAIT_ENHANCERS, WB_KELVIN_PRESETS, WHITE_BALANCES,
+use crate::profile::RawSettingsView;
+use crate::settings::caps::{self, Element, PropertyGroup};
+use crate::settings::{
+    ColorSpace, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer, RecipeMeta,
+    WhiteBalance, DRANGE_PRIORITIES, EFFECTS, FILM_SIMULATIONS, GRAIN_EFFECTS, KELVIN_MAX,
+    KELVIN_MIN, OUTPUT_FORMATS, PORTRAIT_ENHANCERS, WB_KELVIN_PRESETS, WHITE_BALANCES,
 };
-use rawst_link::WhiteBalanceSource;
-
-use crate::caps::{self, Element, PropertyGroup};
+use crate::WhiteBalanceSource;
 
 /// The dynamic-range cell's possible values, in wire units: 100, 200,
-/// and 400 (%). The row steps through these; the cell is a shot
-/// setting the pane displays and edits in Storage but never sends.
-pub const DR_STEPS: [i32; 3] = rawst_link::profile::DYNAMIC_RANGE_STEPS;
+/// and 400 (%). A UI steps through these; the cell is a shot setting
+/// a UI displays and edits but the conversion flow never sends.
+pub const DR_STEPS: [i32; 3] = [100, 200, 400];
+
+/// The exposure-bias cell's legal values, in milli-EV: the 1/3-EV grid
+/// up to the -2..+3 EV range, measured on hardware (probe-out/expo,
+/// 2025): on-grid values render at their face value, off-grid values
+/// are accepted on the wire but silently ignored at render time.
+pub const EXPOSURE_BIAS_STEPS_MILLI_EV: [i32; 16] = [
+    -2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000, 2333, 2667, 3000,
+];
+
+/// Validate an exposure-bias request against the render grid: the
+/// value is either written as-is or rejected, never silently ignored
+/// by the camera as an off-grid request would be.
+pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32, crate::Error> {
+    if EXPOSURE_BIAS_STEPS_MILLI_EV.contains(&milli_ev) {
+        Ok(milli_ev)
+    } else {
+        Err(crate::Error::UnsupportedValue {
+            field: "exposure_bias_milli_ev",
+            value: milli_ev as i64,
+        })
+    }
+}
+
+/// Camera models whose Temperature white balance accepts any value in
+/// range in 10 K steps; every other model (and an unknown one) gets the
+/// presets, which all bodies honor. GFX100 is firmware-dependent
+/// (free-Kelvin from firmware 3) and lands here anyway: a firmware 1/2
+/// body without capability data gets 10 K rounding instead of preset
+/// snapping. Normalized form: uppercase, hyphens and spaces removed
+/// ("X-T30 II" and "XT30II" are the same model).
+const ANY_KELVIN_MODELS: [&str; 21] = [
+    "GFX100",
+    "GFX100II",
+    "GFX100RF",
+    "GFX100S",
+    "GFX100SII",
+    "GFX50SII",
+    "XE4",
+    "XE5",
+    "XH2",
+    "XH2S",
+    "XM5",
+    "XPRO3",
+    "XS10",
+    "XS20",
+    "XT30II",
+    "XT30III",
+    "XT4",
+    "XT5",
+    "XT50",
+    "X100V",
+    "X100VI",
+];
+
+/// Kelvin value the named body actually honors for a requested one:
+/// fine-10K-step models round to the nearest 10; all others snap to
+/// the nearest preset. Unknown models get the presets, which every
+/// body honors. The model is the camera's USB product string.
+pub fn kelvin_for_model(value: i32, model: &str) -> i32 {
+    let value = value.clamp(KELVIN_MIN, KELVIN_MAX);
+    let normalized = model.to_uppercase().replace(['-', ' '], "");
+    if ANY_KELVIN_MODELS.contains(&normalized.as_str()) {
+        return (value + 5) / 10 * 10;
+    }
+    WB_KELVIN_PRESETS
+        .iter()
+        .copied()
+        .min_by_key(|p| (p - value).abs())
+        .unwrap_or(KELVIN_MIN)
+}
 
 /// What kind of pane row a field is, the one input to the mode rules
 /// in app.rs: Metadata = Title/Sensor/Camera (recipe identity, no
@@ -392,9 +462,9 @@ pub struct TypedHooks {
 /// Free).
 #[derive(Clone, Copy)]
 pub struct ChoiceHooks {
-    pub current: fn(&RawSettingsView, &crate::db::RecipeMeta, &Option<PropertyGroup>) -> String,
+    pub current: fn(&RawSettingsView, &RecipeMeta, &Option<PropertyGroup>) -> String,
     pub values: fn(&Option<PropertyGroup>) -> Vec<String>,
-    pub set: fn(&mut RawSettingsView, &mut crate::db::RecipeMeta, &str, &Option<PropertyGroup>),
+    pub set: fn(&mut RawSettingsView, &mut RecipeMeta, &str, &Option<PropertyGroup>),
 }
 
 // ===============================
@@ -1791,7 +1861,7 @@ pub fn snap_view(view: &mut RawSettingsView, caps: &Option<PropertyGroup>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rawst_link::settings::DRangePriority;
+    use crate::settings::DRangePriority;
 
     fn x_t5_caps() -> Option<PropertyGroup> {
         caps::caps_for("X-T5_0200")
@@ -2072,7 +2142,7 @@ mod tests {
     #[test]
     fn choice_and_typed_hooks_survive() {
         let t5 = x_t5_caps();
-        let meta = crate::db::RecipeMeta::default();
+        let meta = RecipeMeta::default();
         // A list row's filter hooks: labels, scoped list, set.
         let film = field("Film simulation");
         let hooks = film.choices().expect("film row takes the filter");
