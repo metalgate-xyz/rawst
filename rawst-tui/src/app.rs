@@ -2501,7 +2501,7 @@ mod tests {
         assert!(app.open_row_filter(&mut ui));
         {
             let filter = ui.row_filter.as_ref().unwrap();
-            assert_eq!(filter.choices.len(), 20, "the full list in Free");
+            assert_eq!(filter.choices.len(), 21, "the full list in Free");
         }
         for c in "reala".chars() {
             ui.row_filter.as_mut().unwrap().push(c);

@@ -99,6 +99,7 @@ const CAMERA_SENSORS: &[(&str, &str, &str)] = &[
     ("X-M5", "X-M5", "X-TRANS V"),
     ("X-E5", "X-E5", "X-TRANS V"),
     ("X-T30III", "X-T30 III", "X-TRANS V"),
+    ("X-T6", "X-T6", "X-TRANS VI"),
 ];
 
 /// The camera models the capability table covers: the Compatibility

@@ -206,6 +206,7 @@ pub fn film_token(f: FilmSimulation) -> &'static str {
         FilmSimulation::EternaBleachBypass => "ETERNA BLEACH BYPASS",
         FilmSimulation::NostalgicNegative => "NOSTALGIC NEGATIVE",
         FilmSimulation::RealaAce => "REALA ACE",
+        FilmSimulation::ForteChrome => "FORTE CHROME",
     }
 }
 
@@ -231,6 +232,7 @@ pub fn film_from_token(token: &str) -> Option<FilmSimulation> {
         "ETERNA BLEACH BYPASS" => FilmSimulation::EternaBleachBypass,
         "NOSTALGIC NEGATIVE" => FilmSimulation::NostalgicNegative,
         "REALA ACE" => FilmSimulation::RealaAce,
+        "FORTE CHROME" => FilmSimulation::ForteChrome,
         _ => return None,
     })
 }

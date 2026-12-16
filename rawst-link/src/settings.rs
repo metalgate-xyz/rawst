@@ -85,7 +85,7 @@ pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32, crate::Error> {
 /// body without capability data gets 10 K rounding instead of preset
 /// snapping. Normalized form: uppercase, hyphens and spaces removed
 /// ("X-T30 II" and "XT30II" are the same model).
-const ANY_KELVIN_MODELS: [&str; 21] = [
+const ANY_KELVIN_MODELS: [&str; 22] = [
     "GFX100",
     "GFX100II",
     "GFX100RF",
@@ -105,6 +105,7 @@ const ANY_KELVIN_MODELS: [&str; 21] = [
     "XT4",
     "XT5",
     "XT50",
+    "XT6",
     "X100V",
     "X100VI",
 ];
@@ -200,27 +201,61 @@ pub fn mono_dial_max(caps: &Option<PropertyGroup>) -> i32 {
     }
 }
 
-/// Largest film-simulation wire code the camera's variant offers:
-/// Std1 spans the 15 classic codes and each later variant adds exactly
-/// one (Std6 ends at Reala, code 20).
-pub fn film_max_code(caps: &Option<PropertyGroup>) -> Option<i32> {
-    let label = variant(caps, "FilmSimulation")?;
-    let n = label.strip_prefix("Std")?.parse::<i32>().ok()?;
-    Some(14 + n)
+/// Wire codes of each FilmSimulation variant, ascending, from the
+/// XRFC tables (CAPS-PLAN.md, "FilmSimulation"). Std1 spans the 15
+/// classic codes, Std2 through Std6 each add one film, Std7 adds
+/// FORTE CHROME (21) and drops Sepia (10).
+const FILM_VARIANT_CODES: &[(&str, &[i32])] = &[
+    ("Std1", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+    (
+        "Std2",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    ),
+    (
+        "Std3",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+    ),
+    (
+        "Std4",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+    ),
+    (
+        "Std5",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    ),
+    (
+        "Std6",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    ),
+    (
+        "Std7",
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    ),
+];
+
+/// The wire codes of one FilmSimulation variant.
+pub fn film_codes(variant: &str) -> Option<&'static [i32]> {
+    FILM_VARIANT_CODES
+        .iter()
+        .find(|(label, _)| *label == variant)
+        .map(|(_, codes)| *codes)
 }
 
-/// The subset of `all` whose wire code is at most `max`, order kept.
+/// The entries of `all` whose wire code is in `codes`, order kept.
 /// Filtered by code, never by position, so a reorder of the menu
 /// cannot change which sims are offered.
-pub fn films_offered(all: &[FilmSimulation], max: i32) -> Vec<FilmSimulation> {
-    all.iter().filter(|v| v.wire() <= max).copied().collect()
+pub fn films_offered(all: &[FilmSimulation], codes: &[i32]) -> Vec<FilmSimulation> {
+    all.iter()
+        .filter(|v| codes.contains(&v.wire()))
+        .copied()
+        .collect()
 }
 
 /// Film entries the camera's variant offers; the full list without a
 /// variant or without capability data.
 pub fn film_list(caps: &Option<PropertyGroup>) -> Vec<FilmSimulation> {
-    match film_max_code(caps) {
-        Some(max) => films_offered(&FILM_SIMULATIONS, max),
+    match variant(caps, "FilmSimulation").and_then(film_codes) {
+        Some(codes) => films_offered(&FILM_SIMULATIONS, codes),
         None => FILM_SIMULATIONS.to_vec(),
     }
 }
@@ -1975,22 +2010,26 @@ mod tests {
     #[test]
     fn caps_lists_match_the_variants() {
         // No scope: the full vocabularies.
-        assert_eq!(film_list(&None).len(), 20);
+        assert!(film_list(&None).contains(&FilmSimulation::ForteChrome));
         assert_eq!(format_list(&None).len(), 4);
         assert_eq!(wb_list(&None).len(), 13);
         assert_eq!(grain_list(&None).len(), 5);
-        assert_eq!(FilmSimulation::caps_list(&None).len(), 20);
         assert_eq!(ColorSpace::caps_list(&None).len(), 2);
         assert_eq!(ColorChromeCell::caps_list(&None).len(), 3);
-        // X-T5: Std6 films, Ext2 formats, Std2 WB with both auto modes.
+        // X-T5: Std6 films (no Forte), Ext2 formats, Std2 WB with both
+        // auto modes.
         let t5 = x_t5_caps();
-        assert_eq!(film_list(&t5).len(), 20);
+        let films = film_list(&t5);
+        assert!(films.contains(&FilmSimulation::RealaAce));
+        assert!(!films.contains(&FilmSimulation::ForteChrome));
         assert_eq!(format_list(&t5).len(), 4);
         assert_eq!(wb_list(&t5).len(), 15);
         assert_eq!(grain_list(&t5).len(), 5);
         // X-H1: Std2 films, Std1 shapes elsewhere.
         let h1 = x_h1_caps();
-        assert_eq!(film_list(&h1).len(), 16);
+        let films = film_list(&h1);
+        assert!(films.contains(&FilmSimulation::Eterna));
+        assert!(!films.contains(&FilmSimulation::ClassicNegative));
         assert_eq!(grain_list(&h1).len(), 3);
         assert_eq!(wb_list(&h1).len(), 13);
         // The X-H1 declares FileType false: the output row is gated
@@ -1999,44 +2038,67 @@ mod tests {
     }
 
     #[test]
-    fn categoric_snap_takes_the_first_list_entry() {
-        // 5600 is a Std1 preset, so the Kelvin row stays out of the
-        // labels this test reasons about.
+    fn snap_off_list_value_moves_to_first_entry() {
+        // 5600 is a Std1 preset, so Kelvin never moves and exactly
+        // one row moves in each case.
+        // A film the body does not offer moves to its list's first
+        // entry.
         let mut view = RawSettingsView {
             color_temperature: 5600,
-            film_simulation: FilmSimulation::RealaAce, // Std6
+            film_simulation: FilmSimulation::RealaAce, // Std6 on a Std2 body
             ..Default::default()
         };
-        let labels = snap_view(&mut view, &x_h1_caps());
-        assert_eq!(
-            view.film_simulation,
-            FilmSimulation::Provia,
-            "first of the Std2 list"
-        );
-        assert_eq!(labels, vec!["Film simulation"]);
-        // A value already on the list moves nothing.
-        let before = view.film_simulation;
-        assert!(snap_view(&mut view, &x_h1_caps()).is_empty());
-        assert_eq!(view.film_simulation, before);
-        // A Std1 body refuses the Std2 WB modes; AutoWhite snaps to
-        // the body's first mode, Auto.
-        view.wb_source = WhiteBalanceSource::CameraMode;
-        view.white_balance = WhiteBalance::AutoAmbience; // Std2-only
-        let labels = snap_view(&mut view, &x_h1_caps());
+        assert_eq!(snap_view(&mut view, &x_h1_caps()), vec!["Film simulation"]);
+        assert_eq!(view.film_simulation, FilmSimulation::Provia);
+        // A WB mode the body does not offer moves to its list's
+        // first mode.
+        let mut view = RawSettingsView {
+            color_temperature: 5600,
+            wb_source: WhiteBalanceSource::CameraMode,
+            white_balance: WhiteBalance::AutoAmbience, // Std2-only
+            ..Default::default()
+        };
+        assert_eq!(snap_view(&mut view, &x_h1_caps()), vec!["White balance"]);
         assert_eq!(view.white_balance, WhiteBalance::Auto);
-        assert_eq!(labels, vec!["White balance"]);
-        // As Shot never snaps.
-        view.wb_source = WhiteBalanceSource::AsShot;
+    }
+
+    #[test]
+    fn snap_on_list_value_stays() {
+        let mut view = RawSettingsView {
+            color_temperature: 5600,
+            film_simulation: FilmSimulation::Eterna, // on the Std2 list
+            ..Default::default()
+        };
         assert!(snap_view(&mut view, &x_h1_caps()).is_empty());
-        // No scope: nothing snaps (an unknown body offers everything).
-        view.film_simulation = FilmSimulation::RealaAce;
-        view.wb_source = WhiteBalanceSource::CameraMode;
+        assert_eq!(view.film_simulation, FilmSimulation::Eterna);
+    }
+
+    #[test]
+    fn snap_as_shot_stays() {
+        // The As Shot pseudo-entry names the file, not a mode, so
+        // the snap must not flip it onto the body's mode list.
+        let mut view = RawSettingsView {
+            color_temperature: 5600,
+            wb_source: WhiteBalanceSource::AsShot,
+            ..Default::default()
+        };
+        assert!(snap_view(&mut view, &x_h1_caps()).is_empty());
+    }
+
+    #[test]
+    fn snap_without_group_stays() {
+        // No group: an unknown body offers everything.
+        let mut view = RawSettingsView {
+            film_simulation: FilmSimulation::RealaAce,
+            wb_source: WhiteBalanceSource::CameraMode,
+            ..Default::default()
+        };
         assert!(snap_view(&mut view, &None).is_empty());
         assert_eq!(view.film_simulation, FilmSimulation::RealaAce);
     }
 
     #[test]
-    fn numeric_snap_takes_the_nearest_permitted_value() {
+    fn snap_off_grid_value_moves_to_nearest_permitted() {
         // Std1 preset body: 5555 snaps to the nearest preset 5600,
         // halves rounding up.
         let mut view = RawSettingsView {

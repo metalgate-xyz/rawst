@@ -671,6 +671,33 @@ mod tests {
     }
 
     #[test]
+    fn forte_chrome_round_trips_the_wire_cell() {
+        // Wire 21 is the X-T6's film simulation: an as-shot 21 must
+        // decode as Forte (not the Provia fallback), a Forte edit must
+        // write 21 into cell 8, and the patched profile must read back
+        // as Forte. This is the camera-facing behavior the enum arm
+        // exists for, independent of any capability table.
+        let raw = fixture("xt5_d185_2.bin");
+        let mut p = Profile::parse(&raw).unwrap();
+        p.set_cell(CELL_FILM_SIMULATION, 21).unwrap();
+        let base = read_settings(&p);
+        assert_eq!(base.film_simulation, FilmSimulation::ForteChrome);
+        let mut new = base;
+        new.film_simulation = FilmSimulation::ClassicChrome;
+        apply_settings(&mut p, &new, &base, "X-T6").unwrap();
+        assert_eq!(p.cell(CELL_FILM_SIMULATION), Some(11));
+        // And back: the patched profile re-reads and re-writes as 21.
+        let back = read_settings(&p);
+        assert_eq!(back.film_simulation, FilmSimulation::ClassicChrome);
+        let mut again = back;
+        again.film_simulation = FilmSimulation::ForteChrome;
+        apply_settings(&mut p, &again, &back, "X-T6").unwrap();
+        assert_eq!(p.cell(CELL_FILM_SIMULATION), Some(21));
+        let final_view = read_settings(&p);
+        assert_eq!(final_view.film_simulation, FilmSimulation::ForteChrome);
+    }
+
+    #[test]
     fn patch_never_writes_the_dynamic_range_cell() {
         // The DR cell is a shot setting: whatever the view holds, the
         // cell keeps its as-shot bytes.

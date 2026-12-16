@@ -190,6 +190,7 @@ pub enum FilmSimulation {
     EternaBleachBypass,
     NostalgicNegative,
     RealaAce,
+    ForteChrome,
 }
 
 impl FilmSimulation {
@@ -215,6 +216,7 @@ impl FilmSimulation {
             FilmSimulation::EternaBleachBypass => 18,
             FilmSimulation::NostalgicNegative => 19,
             FilmSimulation::RealaAce => 20,
+            FilmSimulation::ForteChrome => 21,
         }
     }
 
@@ -240,6 +242,7 @@ impl FilmSimulation {
             18 => FilmSimulation::EternaBleachBypass,
             19 => FilmSimulation::NostalgicNegative,
             20 => FilmSimulation::RealaAce,
+            21 => FilmSimulation::ForteChrome,
             _ => FilmSimulation::Provia,
         }
     }
@@ -267,6 +270,7 @@ impl FilmSimulation {
             FilmSimulation::EternaBleachBypass => "Bleach Bypass",
             FilmSimulation::NostalgicNegative => "Nostalgic Neg",
             FilmSimulation::RealaAce => "Reala",
+            FilmSimulation::ForteChrome => "Forte Chrome",
         }
     }
 }
@@ -473,7 +477,7 @@ impl ColorSpace {
 /// ordered (film sims, formats) and the rest in the order the camera
 /// menus use. The StdN-variant filtering (which entries a body offers)
 /// stays with the capability tables, not these lists.
-pub const FILM_SIMULATIONS: [FilmSimulation; 20] = [
+pub const FILM_SIMULATIONS: [FilmSimulation; 21] = [
     FilmSimulation::Provia,
     FilmSimulation::Velvia,
     FilmSimulation::Astia,
@@ -494,6 +498,7 @@ pub const FILM_SIMULATIONS: [FilmSimulation; 20] = [
     FilmSimulation::EternaBleachBypass,
     FilmSimulation::NostalgicNegative,
     FilmSimulation::RealaAce,
+    FilmSimulation::ForteChrome,
 ];
 
 /// The Std1 white-balance mode set with the As Shot pseudo-entry last;

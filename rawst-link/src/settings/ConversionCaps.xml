@@ -43,6 +43,7 @@
         <Compatibility Device="X-M5_0100">X-M5Config1</Compatibility>
         <Compatibility Device="X-E5_0100">X-E5Config1</Compatibility>
         <Compatibility Device="X-T30III_0100">X-T30IIIConfig1</Compatibility>
+        <Compatibility Device="X-T6_0100">X-T6Config1</Compatibility>
         <DefaultConfig>StdConfig1</DefaultConfig>
     </Compatibilitys>
     <PropertyGroups>
@@ -1119,6 +1120,41 @@
             <CustomSetting>true</CustomSetting>
             <HDR>true</HDR>
             <PortraitEnhancer>true</PortraitEnhancer>
+        </PropertyGroup>
+        <PropertyGroup Config="X-T6Config1" >
+            <FileType type="Ext2">true</FileType>
+            <ImageSize type="Std5">true</ImageSize>           <!-- [type] is Std1 or Std2 or Ext1 -->
+            <ImageQuality type="Std1">true</ImageQuality>    <!-- [type] is Std1 or Ext1 -->
+            <PreviewImage>true</PreviewImage>
+            <ExposureBias>true</ExposureBias>
+            <ExposureBiasRange>M2P3</ExposureBiasRange>
+            <DynamicRange>true</DynamicRange>
+            <WideDynamicRange>false</WideDynamicRange>
+            <FilmSimulation type="Std7">true</FilmSimulation> <!-- [type] is Std1 or Std2 or Std3 or Std4 or Std5 or Std6 -->
+            <BlackImageTone>false</BlackImageTone>
+            <MonochromaticColor>true</MonochromaticColor>
+            <GrainEffect type="Std2">true</GrainEffect>
+            <ChromeEffect>true</ChromeEffect>
+            <ColorChromeBlue>true</ColorChromeBlue>
+            <SmoothSkinEffect>true</SmoothSkinEffect>
+            <WhiteBalance type="Std2">true</WhiteBalance>     <!-- [type] is Std1 or Std2 -->
+            <WBColorTemp type="Std2">true</WBColorTemp>       <!-- [type] is Std1 or Std2 -->
+            <WBShift_RB>true</WBShift_RB>
+            <HighlightTone type="Std2">true</HighlightTone>   <!-- [type] is Std1 or Std2 -->
+            <ShadowTone type="Std2">true</ShadowTone>         <!-- [type] is Std1 or Std2 -->
+            <Color>true</Color>
+            <Sharpness>true</Sharpness>
+            <NoiseReduction type="Std2">true</NoiseReduction> <!-- [type] is Std1 or Std2 -->
+            <Clarity>true</Clarity>
+            <LensModulationOpt>true</LensModulationOpt>
+            <ColorSpace>true</ColorSpace>
+            <Rating>false</Rating>
+            <CustomSetting>true</CustomSetting>
+            <HDR>true</HDR>
+            <DigitalTeleConv type="Std2">true</DigitalTeleConv>
+            <AINR>true</AINR>
+            <LocalToneMapping>true</LocalToneMapping>
+            <DRangePriorityEx>true</DRangePriorityEx>
         </PropertyGroup>
     </PropertyGroups>
 </ConversionCaps>

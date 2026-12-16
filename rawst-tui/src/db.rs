@@ -818,8 +818,8 @@ mod tests {
 
     #[test]
     fn unknown_film_token_leaves_the_base_untouched() {
-        // FORTE CHROME appears in the seed DB on X-Trans VI pages but
-        // has no enum value; loading it must not corrupt the view.
+        // apply_overlay is lenient by design: a token the film table
+        // does not carry must not corrupt the view or fail the load.
         let mut v = RawSettingsView {
             film_simulation: FilmSimulation::Eterna,
             ..Default::default()
@@ -827,7 +827,7 @@ mod tests {
         apply_overlay(
             &mut v,
             &OverlayRow {
-                film_simulation: Some("FORTE CHROME".to_string()),
+                film_simulation: Some("NO SUCH FILM".to_string()),
                 ..OverlayRow::empty()
             },
         );
