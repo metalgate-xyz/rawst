@@ -164,10 +164,11 @@ impl Profile {
         if cells >= 2 {
             let dr = cell_at(bytes, CELL_BASE, CELL_DYNAMIC_RANGE);
             let film = cell_at(bytes, CELL_BASE, CELL_FILM_SIMULATION);
-            // The cell holds either a rawst-writable value or one of
-            // the camera-shot states; anything else means the base
-            // guess is wrong or the blob is not a profile.
-            if (DYNAMIC_RANGE_STEPS.contains(&dr) || DYNAMIC_RANGE_SHOT_STATES.contains(&dr))
+            // The cell holds a percentage rawst can read back, or a
+            // capture-time value (-1 DR-Auto, 800 HDR) measured
+            // probes have landed in the cell; anything else means
+            // the base guess is wrong or the blob is not a profile.
+            if [-1, 100, 200, 400, 800].contains(&dr)
                 && (1..=0x14).contains(&film)
             {
                 return Ok(Self {
@@ -215,17 +216,6 @@ impl Profile {
         let off = CELL_BASE + 4 * index;
         self.bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
         Ok(())
-    }
-
-    /// The as-shot dynamic range of the loaded RAF (cell 6), when the
-    /// cell exists and holds a percentage. A requested DR above this
-    /// value is capped to it before writing: higher values render with a
-    /// heavy green cast.
-    pub fn as_shot_dynamic_range(&self) -> Option<i32> {
-        match self.cell(CELL_DYNAMIC_RANGE) {
-            Some(v) if DYNAMIC_RANGE_STEPS.contains(&v) => Some(v),
-            _ => None,
-        }
     }
 
     /// Build the 629-byte host-write form: the camera's IOPCode, every
@@ -459,19 +449,10 @@ pub const EXPOSURE_BIAS_STEPS_MILLI_EV: [i32; 16] = [
     -2000, -1667, -1333, -1000, -667, -333, 0, 333, 667, 1000, 1333, 1667, 2000, 2333, 2667, 3000,
 ];
 
-/// The dynamic-range cell's values rawst may write, in wire units:
-/// 100, 200, and 400 (%). `Profile::parse` additionally accepts two
-/// camera-shot states rawst never writes, see `DYNAMIC_RANGE_SHOT_STATES`.
+/// The dynamic-range cell's possible values, in wire units:
+/// 100, 200, and 400 (%). The TUI steps through these; the cell is
+/// a shot setting rawst displays but never writes.
 pub const DYNAMIC_RANGE_STEPS: [i32; 3] = [100, 200, 400];
-
-/// Extra dynamic-range values an as-shot profile can carry, from
-/// measured d185 evidence (fujifilm-ptp-reference docs/06, built on
-/// libfuji/FilmKit/fujicli captures): -1 is the DR-Auto state (no
-/// proven Auto encoding exists; renders like DR100), 800 is HDR
-/// capture (HDR800+ pairs it with cell 7 = 3). Capture-time camera
-/// states: the DR row is read-only on the camera path and the write
-/// path accepts only `DYNAMIC_RANGE_STEPS`.
-pub const DYNAMIC_RANGE_SHOT_STATES: [i32; 2] = [-1, 800];
 
 /// Validate an exposure-bias request against the render grid: the
 /// value is either written as-is or rejected, never silently ignored
@@ -488,15 +469,12 @@ pub fn exposure_bias_for_wire(milli_ev: i32) -> Result<i32> {
 }
 
 /// Write the cells where `new` differs from `base` into `profile`,
-/// leaving every other byte untouched. A requested dynamic range above
-/// the RAF's as-shot value is capped to the as-shot value (higher values
-/// render with a green cast). The shooting-condition, image-size,
-/// and image-quality cells are never written either: they are the
-/// camera's own choices, not host settings, and patch-in-place already
-/// preserves them. A dynamic-range request that is not 100/200/400 is
-/// ignored rather than written, so a default-zero view cannot corrupt
-/// the cell. `model` is the camera's USB product string, which decides
-/// how a requested Kelvin value snaps to a value the body honors.
+/// leaving every other byte untouched. The shooting-condition,
+/// image-size, image-quality, and dynamic-range cells are never
+/// written: they are the camera's own shot settings, not host
+/// settings, and patch-in-place already preserves them. `model` is
+/// the camera's USB product string, which decides how a requested
+/// Kelvin value snaps to a value the body honors.
 pub fn apply_settings(
     profile: &mut Profile,
     new: &RawSettingsView,
@@ -513,13 +491,6 @@ pub fn apply_settings(
             CELL_EXPOSURE_BIAS,
             exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
         )?;
-    }
-    if new.dynamic_range != base.dynamic_range && DYNAMIC_RANGE_STEPS.contains(&new.dynamic_range) {
-        let capped = match profile.as_shot_dynamic_range() {
-            Some(shot) if new.dynamic_range > shot => shot,
-            _ => new.dynamic_range,
-        };
-        set(profile, CELL_DYNAMIC_RANGE, capped)?;
     }
     if new.d_range_priority != base.d_range_priority {
         set(profile, CELL_DRANGE_PRIORITY, new.d_range_priority.wire())?;
@@ -727,7 +698,9 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_range_is_capped_to_as_shot() {
+    fn patch_never_writes_the_dynamic_range_cell() {
+        // The DR cell is a shot setting: whatever the view holds, the
+        // cell keeps its as-shot bytes.
         let raw = fixture("xt5_d185_2.bin");
         let mut p = Profile::parse(&raw).unwrap();
         let base = read_settings(&p);
