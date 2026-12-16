@@ -1,19 +1,54 @@
-//! The settings field registry: every field a settings UI shows, its
-//! class, its value list or numeric grid, its stepping and typed
-//! input rules, and the snap that moves a value onto the attached
-//! body's vocabulary. The registry is the camera's data model, not a
-//! UI's: any client (a TUI, a GUI, a probe) reads the same lists,
-//! grids, gates, and snap targets instead of reinventing them. The
-//! client's mode machine decides when a field is editable; this
+//! Camera settings: the single data model every client (a TUI, a GUI,
+//! a probe) reads instead of reinventing it. This file is the field
+//! registry, the master concern: one entry per field a settings UI
+//! shows, binding a vocabulary value (`values`) to the question "what
+//! does this body accept" (`caps`), plus the snap that moves an
+//! off-vocabulary value onto the attached body's lists and grids.
+//! The client's mode machine decides when a field is editable; this
 //! module says what the field is and how its value moves.
+//!
+//! Boundaries of the sibling concerns, each in its own file:
+//! - `values`: the wire vocabulary — one enum per profile cell with
+//!   its wire codes and menu labels, the cycle-order constants, the
+//!   Kelvin bounds, `RecipeMeta`. A wire code lives there and
+//!   nowhere else.
+//! - `caps`: which values a body offers — the capability table
+//!   (ConversionCaps.xml) keyed by the tether condition code, its
+//!   vocabulary-only questions (element offered?, variant label?,
+//!   camera/sensor pairs). Capability data lives there and nowhere
+//!   else.
+//! - `tokens`: the storage spelling — one bidirectional mapping
+//!   between each value and the canonical uppercase token the recipe
+//!   database stores. A token lives there and nowhere else.
+//!
+//! Overlap rules: each representation exists in exactly one file —
+//! wire code (`values`), capability fact (`caps`), per-field behavior
+//! (here), storage token (`tokens`). `RawSettingsView` lives in
+//! `profile` because it is the typed shape of the 0xD185 blob, not a
+//! choice vocabulary; the registry reads and writes its cells but
+//! does not declare them. Two cross-concern tables live here because
+//! their semantics belong beside the fields they constrain: the
+//! fine-Kelvin model list (`kelvin_for_model`, keyed by USB product
+//! name, the no-caps answer to "what does this body honor") and the
+//! exposure-bias render grid
+//! (`EXPOSURE_BIAS_STEPS_MILLI_EV` + validator), which
+//! `profile::apply_settings` consumes from here as the single
+//! source. The one-completeness rule: every per-field fact in the
+//! crate (list, grid, gate, variant filter, snap target, label) is
+//! declared in this file exactly once.
+
+pub mod caps;
+pub mod tokens;
+pub mod values;
+
+pub use caps::{cameras, caps_for, sensor_of, sensors, Element, PropertyGroup};
+pub use values::{
+    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer,
+    RecipeMeta, WhiteBalance, DRANGE_PRIORITIES, EFFECTS, FILM_SIMULATIONS, GRAIN_EFFECTS,
+    KELVIN_MAX, KELVIN_MIN, OUTPUT_FORMATS, PORTRAIT_ENHANCERS, WB_KELVIN_PRESETS, WHITE_BALANCES,
+};
 
 use crate::profile::RawSettingsView;
-use crate::settings::caps::{self, Element, PropertyGroup};
-use crate::settings::{
-    ColorSpace, Effect, FilmSimulation, Grain, OutputFormat, PortraitEnhancer, RecipeMeta,
-    WhiteBalance, DRANGE_PRIORITIES, EFFECTS, FILM_SIMULATIONS, GRAIN_EFFECTS, KELVIN_MAX,
-    KELVIN_MIN, OUTPUT_FORMATS, PORTRAIT_ENHANCERS, WB_KELVIN_PRESETS, WHITE_BALANCES,
-};
 use crate::WhiteBalanceSource;
 
 /// The dynamic-range cell's possible values, in wire units: 100, 200,
@@ -1862,6 +1897,23 @@ pub fn snap_view(view: &mut RawSettingsView, caps: &Option<PropertyGroup>) -> Ve
 mod tests {
     use super::*;
     use crate::settings::DRangePriority;
+
+    #[test]
+    fn kelvin_snaps_per_model() {
+        // Fine-step models round to the nearest 10 K.
+        assert_eq!(kelvin_for_model(5555, "X-T5"), 5560);
+        assert_eq!(kelvin_for_model(6321, "GFX100S"), 6320);
+        // Preset models snap to the nearest measured preset.
+        assert_eq!(kelvin_for_model(5555, "X-T30"), 5600);
+        assert_eq!(kelvin_for_model(4001, "X-T30"), 4000);
+        // Unknown models get the presets.
+        assert_eq!(kelvin_for_model(5555, "Some Future Body"), 5600);
+        // Out-of-range requests clamp into the honored range.
+        assert_eq!(kelvin_for_model(100, "X-T5"), 2500);
+        assert_eq!(kelvin_for_model(99999, "X-T30"), 10000);
+        // Model names normalize: hyphens and spaces disappear.
+        assert_eq!(kelvin_for_model(5321, "X-T30 II"), 5320);
+    }
 
     fn x_t5_caps() -> Option<PropertyGroup> {
         caps::caps_for("X-T5_0200")

@@ -462,7 +462,7 @@ pub fn apply_settings(
         set(
             profile,
             CELL_EXPOSURE_BIAS,
-            crate::settings::fields::exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
+            crate::settings::exposure_bias_for_wire(new.exposure_bias_milli_ev)?,
         )?;
     }
     if new.d_range_priority != base.d_range_priority {
@@ -498,7 +498,7 @@ pub fn apply_settings(
         set(profile, CELL_WB_SHIFT_B, new.wb_shift_b.clamp(-9, 9))?;
     }
     if new.color_temperature != base.color_temperature {
-        let honored = crate::settings::fields::kelvin_for_model(new.color_temperature, model);
+        let honored = crate::settings::kelvin_for_model(new.color_temperature, model);
         set(profile, CELL_WB_COLOR_TEMP, honored)?;
     }
     if new.highlight_tone != base.highlight_tone {

@@ -17,9 +17,13 @@ use std::path::{Path, PathBuf};
 
 use rawst_link::profile::RawSettingsView;
 pub use rawst_link::settings::RecipeMeta;
-use rawst_link::settings::{
-    ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, PortraitEnhancer, WhiteBalance,
+use rawst_link::settings::tokens::{
+    color_space_from_token, color_space_token, effect_from_token, effect_token, dr_from_token,
+    dr_priority_from_token, dr_priority_token, dr_token, film_from_token, film_token,
+    grain_from_tokens, grain_tokens, portrait_from_token, portrait_token, wb_from_token,
+    wb_token,
 };
+use rawst_link::settings::WhiteBalance;
 use rawst_link::WhiteBalanceSource;
 use rusqlite::Connection;
 
@@ -458,220 +462,6 @@ pub fn apply_overlay(base: &mut RawSettingsView, row: &OverlayRow) {
     }
 }
 
-/// Overlay pair for the WB columns: the source plus the mode the pair
-/// writes.
-fn wb_from_token(token: &str) -> Option<(WhiteBalanceSource, WhiteBalance)> {
-    Some(match token {
-        "AS_SHOT" => (WhiteBalanceSource::AsShot, WhiteBalance::AsShot),
-        "AUTO" => (WhiteBalanceSource::CameraMode, WhiteBalance::Auto),
-        "DAYLIGHT" => (WhiteBalanceSource::CameraMode, WhiteBalance::Daylight),
-        "INCANDESCENT" => (WhiteBalanceSource::CameraMode, WhiteBalance::Incandescent),
-        "UNDERWATER" => (WhiteBalanceSource::CameraMode, WhiteBalance::Underwater),
-        "FLUORESCENT 1" => (
-            WhiteBalanceSource::CameraMode,
-            WhiteBalance::FluorescentLight1,
-        ),
-        "FLUORESCENT 2" => (
-            WhiteBalanceSource::CameraMode,
-            WhiteBalance::FluorescentLight2,
-        ),
-        "FLUORESCENT 3" => (
-            WhiteBalanceSource::CameraMode,
-            WhiteBalance::FluorescentLight3,
-        ),
-        "SHADE" => (WhiteBalanceSource::CameraMode, WhiteBalance::Shade),
-        "COLOR_TEMPERATURE" => (
-            WhiteBalanceSource::CameraMode,
-            WhiteBalance::ColorTemperature,
-        ),
-        "CUSTOM 1" => (WhiteBalanceSource::CameraMode, WhiteBalance::Custom1),
-        "CUSTOM 2" => (WhiteBalanceSource::CameraMode, WhiteBalance::Custom2),
-        "CUSTOM 3" => (WhiteBalanceSource::CameraMode, WhiteBalance::Custom3),
-        "AUTO WHITE" => (WhiteBalanceSource::CameraMode, WhiteBalance::AutoWhite),
-        "AUTO AMBIENCE" => (WhiteBalanceSource::CameraMode, WhiteBalance::AutoAmbience),
-        _ => return None,
-    })
-}
-
-fn wb_token(source: WhiteBalanceSource, mode: WhiteBalance) -> &'static str {
-    match (source, mode) {
-        (WhiteBalanceSource::AsShot, _) => "AS_SHOT",
-        (_, WhiteBalance::Auto) => "AUTO",
-        (_, WhiteBalance::Daylight) => "DAYLIGHT",
-        (_, WhiteBalance::Incandescent) => "INCANDESCENT",
-        (_, WhiteBalance::Underwater) => "UNDERWATER",
-        (_, WhiteBalance::FluorescentLight1) => "FLUORESCENT 1",
-        (_, WhiteBalance::FluorescentLight2) => "FLUORESCENT 2",
-        (_, WhiteBalance::FluorescentLight3) => "FLUORESCENT 3",
-        (_, WhiteBalance::Shade) => "SHADE",
-        (_, WhiteBalance::ColorTemperature) => "COLOR_TEMPERATURE",
-        (_, WhiteBalance::Custom1) => "CUSTOM 1",
-        (_, WhiteBalance::Custom2) => "CUSTOM 2",
-        (_, WhiteBalance::Custom3) => "CUSTOM 3",
-        (_, WhiteBalance::AutoWhite) => "AUTO WHITE",
-        (_, WhiteBalance::AutoAmbience) => "AUTO AMBIENCE",
-        // Not reachable: a CameraMode source always names a mode.
-        _ => "AS_SHOT",
-    }
-}
-
-fn grain_from_tokens(effect: &str, size: &str) -> Grain {
-    match (effect, size) {
-        ("OFF", _) => Grain::Off,
-        ("WEAK", "LARGE") => Grain::WeakLarge,
-        ("STRONG", "LARGE") => Grain::StrongLarge,
-        ("WEAK", _) => Grain::WeakSmall,
-        ("STRONG", _) => Grain::StrongSmall,
-        _ => Grain::Off,
-    }
-}
-
-fn grain_tokens(g: Grain) -> (&'static str, &'static str) {
-    match g {
-        Grain::Off => ("OFF", "OFF"),
-        Grain::WeakSmall => ("WEAK", "SMALL"),
-        Grain::StrongSmall => ("STRONG", "SMALL"),
-        Grain::WeakLarge => ("WEAK", "LARGE"),
-        Grain::StrongLarge => ("STRONG", "LARGE"),
-    }
-}
-
-fn effect_token(e: Effect) -> &'static str {
-    match e {
-        Effect::Off => "OFF",
-        Effect::Weak => "WEAK",
-        Effect::Strong => "STRONG",
-    }
-}
-
-fn effect_from_token(token: &str) -> Option<Effect> {
-    match token {
-        "OFF" => Some(Effect::Off),
-        "WEAK" => Some(Effect::Weak),
-        "STRONG" => Some(Effect::Strong),
-        _ => None,
-    }
-}
-
-fn dr_priority_token(p: DRangePriority) -> &'static str {
-    match p {
-        DRangePriority::Off => "OFF",
-        DRangePriority::Weak => "WEAK",
-        DRangePriority::Strong => "STRONG",
-        DRangePriority::Auto => "AUTO",
-    }
-}
-
-fn dr_priority_from_token(token: &str) -> Option<DRangePriority> {
-    match token {
-        "OFF" => Some(DRangePriority::Off),
-        "WEAK" => Some(DRangePriority::Weak),
-        "STRONG" => Some(DRangePriority::Strong),
-        "AUTO" => Some(DRangePriority::Auto),
-        _ => None,
-    }
-}
-
-fn dr_token(v: i32) -> String {
-    format!("DR{v}")
-}
-
-fn dr_from_token(token: &str) -> Option<i32> {
-    match token {
-        "DR100" => Some(100),
-        "DR200" => Some(200),
-        "DR400" => Some(400),
-        // DR-Auto is a capture decision the profile cell cannot
-        // encode into a pane value; the pane row keeps its base.
-        _ => None,
-    }
-}
-
-fn portrait_token(p: PortraitEnhancer) -> &'static str {
-    match p {
-        PortraitEnhancer::Off => "OFF",
-        PortraitEnhancer::Soft => "SOFT",
-        PortraitEnhancer::Medium => "MEDIUM",
-        PortraitEnhancer::Hard => "HARD",
-    }
-}
-
-fn portrait_from_token(token: &str) -> Option<PortraitEnhancer> {
-    match token {
-        "OFF" => Some(PortraitEnhancer::Off),
-        "SOFT" => Some(PortraitEnhancer::Soft),
-        "MEDIUM" => Some(PortraitEnhancer::Medium),
-        "HARD" => Some(PortraitEnhancer::Hard),
-        _ => None,
-    }
-}
-
-fn color_space_token(c: ColorSpace) -> &'static str {
-    match c {
-        ColorSpace::Srgb => "SRGB",
-        ColorSpace::AdobeRgb => "ADOBE RGB",
-    }
-}
-
-fn color_space_from_token(token: &str) -> Option<ColorSpace> {
-    match token {
-        "SRGB" => Some(ColorSpace::Srgb),
-        "ADOBE RGB" => Some(ColorSpace::AdobeRgb),
-        _ => None,
-    }
-}
-
-fn film_token(f: FilmSimulation) -> &'static str {
-    match f {
-        FilmSimulation::Provia => "PROVIA",
-        FilmSimulation::Velvia => "VELVIA",
-        FilmSimulation::Astia => "ASTIA",
-        FilmSimulation::ProNegHi => "PRO NEG HI",
-        FilmSimulation::ProNegStd => "PRO NEG STD",
-        FilmSimulation::Monochrome => "MONOCHROME",
-        FilmSimulation::MonochromeYe => "MONOCHROME +YE",
-        FilmSimulation::MonochromeR => "MONOCHROME +R",
-        FilmSimulation::MonochromeG => "MONOCHROME +G",
-        FilmSimulation::Sepia => "SEPIA",
-        FilmSimulation::ClassicChrome => "CLASSIC CHROME",
-        FilmSimulation::Acros => "ACROS",
-        FilmSimulation::AcrosYe => "ACROS +YE",
-        FilmSimulation::AcrosR => "ACROS +R",
-        FilmSimulation::AcrosG => "ACROS +G",
-        FilmSimulation::Eterna => "ETERNA",
-        FilmSimulation::ClassicNegative => "CLASSIC NEGATIVE",
-        FilmSimulation::EternaBleachBypass => "ETERNA BLEACH BYPASS",
-        FilmSimulation::NostalgicNegative => "NOSTALGIC NEGATIVE",
-        FilmSimulation::RealaAce => "REALA ACE",
-    }
-}
-
-fn film_from_token(token: &str) -> Option<FilmSimulation> {
-    Some(match token {
-        "PROVIA" => FilmSimulation::Provia,
-        "VELVIA" => FilmSimulation::Velvia,
-        "ASTIA" => FilmSimulation::Astia,
-        "PRO NEG HI" => FilmSimulation::ProNegHi,
-        "PRO NEG STD" => FilmSimulation::ProNegStd,
-        "MONOCHROME" => FilmSimulation::Monochrome,
-        "MONOCHROME +YE" => FilmSimulation::MonochromeYe,
-        "MONOCHROME +R" => FilmSimulation::MonochromeR,
-        "MONOCHROME +G" => FilmSimulation::MonochromeG,
-        "SEPIA" => FilmSimulation::Sepia,
-        "CLASSIC CHROME" => FilmSimulation::ClassicChrome,
-        "ACROS" => FilmSimulation::Acros,
-        "ACROS +YE" => FilmSimulation::AcrosYe,
-        "ACROS +R" => FilmSimulation::AcrosR,
-        "ACROS +G" => FilmSimulation::AcrosG,
-        "ETERNA" => FilmSimulation::Eterna,
-        "CLASSIC NEGATIVE" => FilmSimulation::ClassicNegative,
-        "ETERNA BLEACH BYPASS" => FilmSimulation::EternaBleachBypass,
-        "NOSTALGIC NEGATIVE" => FilmSimulation::NostalgicNegative,
-        "REALA ACE" => FilmSimulation::RealaAce,
-        _ => return None,
-    })
-}
-
 /// One DB-row-shaped encoding of a meta plus typed values, built for
 /// `save`.
 struct Sheet {
@@ -839,6 +629,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rawst_link::settings::{
+        ColorSpace, DRangePriority, Effect, FilmSimulation, Grain, PortraitEnhancer,
+    };
     use test_support::test_db;
 
     #[test]

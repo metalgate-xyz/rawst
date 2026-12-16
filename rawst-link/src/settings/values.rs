@@ -1,16 +1,12 @@
-//! Camera settings: the wire enums with their encoding, plus the
-//! field registry (`fields`) and the capability table (`caps`)
-//! shared by every client. Every value here is the camera's own
-//! wire encoding, not an API-local scheme.
-
-pub mod caps;
-pub mod fields;
-
-pub use caps::{cameras, caps_for, sensor_of, sensors, Element, PropertyGroup};
-pub use fields::{
-    all_fields, field_offered, is_never_wired, snap_view, stepped_choice, ChoiceHooks,
-    CategoricValue, FieldClass, Gate, MetaField, NumericValue, SettingField, TypedHooks,
-};
+//! The wire vocabulary: the "what does a value mean" concern of the
+//! settings model. One enum per profile cell with its wire codes and
+//! menu labels, the order constants every UI cycles in, the Kelvin
+//! range bounds and preset ladder, and `RecipeMeta`, the identity a
+//! stored recipe carries beside its values. A wire code exists here
+//! and nowhere else. Nothing here knows which bodies offer which
+//! values (that is `caps`), how a field steps, gates, or snaps (that
+//! is the registry in the master file), or the storage spelling
+//! (`tokens`).
 
 /// Recipe identity shown beside the values: the three identity-adjacent
 /// TEXT columns every storage UI carries (title, camera model, sensor
@@ -169,7 +165,6 @@ pub const WB_KELVIN_PRESETS: [i32; 31] = [
 pub const KELVIN_MIN: i32 = 2500;
 pub const KELVIN_MAX: i32 = 10000;
 
-pub use fields::{exposure_bias_for_wire, kelvin_for_model};
 
 /// Film simulation (profile cell 8), same values as bank property 0xD192.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -557,177 +552,10 @@ pub const OUTPUT_FORMATS: [OutputFormat; 4] = [
     OutputFormat::Heif,
 ];
 
-/// Object information for the RAW upload: the dataset sent with vendor
-/// op 0x900C. A standard PTP ObjectInfo with only three nonzero
-/// regions: the object format code 0xF802, the RAW byte size, and the
-/// fixed upload filename "FUP_FILE.dat" as a PTP string at +0x34.
-#[derive(Debug, Clone)]
-pub struct ObjectInfo {
-    /// Storage id; the upload always announces 0.
-    pub storage_id: u32,
-    pub object_format: u16,
-    pub filename: String,
-    /// Byte size of the announced object (ObjectCompressedSize).
-    pub object_size: u32,
-}
-
-/// Wire size of the object-info blob sent with the upload.
-pub const OBJECT_INFO_LEN: usize = 0x72;
-/// Object format code for a Fujifilm RAW (RAF) upload.
-pub const OBJECT_FORMAT_RAF: u16 = 0xF802;
-/// Fixed filename the camera expects the uploaded RAW under.
-pub const UPLOAD_NAME: &str = "FUP_FILE.dat";
-
-impl ObjectInfo {
-    pub fn for_raw(size: u32) -> Self {
-        Self {
-            storage_id: 0,
-            object_format: OBJECT_FORMAT_RAF,
-            filename: UPLOAD_NAME.to_string(),
-            object_size: size,
-        }
-    }
-
-    /// Encode the 0x72-byte vendor blob sent with SendObjectInfo.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = vec![0u8; OBJECT_INFO_LEN];
-        b[0..4].copy_from_slice(&self.storage_id.to_le_bytes());
-        b[4..6].copy_from_slice(&self.object_format.to_le_bytes());
-        b[8..12].copy_from_slice(&self.object_size.to_le_bytes());
-        let name = crate::ptp::encode_ptp_string(&self.filename);
-        let cap = OBJECT_INFO_LEN - 0x34;
-        let n = name.len().min(cap);
-        b[0x34..0x34 + n].copy_from_slice(&name[..n]);
-        b
-    }
-
-    /// Parse a standard PTP ObjectInfo dataset (from GetObjectInfo
-    /// 0x1008): a fixed 52-byte head, then the filename PTP string.
-    pub fn parse_standard(bytes: &[u8]) -> Result<Self, crate::Error> {
-        const FIXED: usize = 52;
-        if bytes.len() < FIXED {
-            return Err(crate::Error::BadObjectInfo {
-                got: bytes.len(),
-                need: FIXED,
-            });
-        }
-        let storage_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-        let object_format = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        let object_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let filename = crate::ptp::parse_ptp_string(&bytes[FIXED..]).unwrap_or_default();
-        Ok(Self {
-            storage_id,
-            object_format,
-            filename,
-            object_size,
-        })
-    }
-}
-
-/// List entry code that marks a converted image object.
-pub const CONVERTED_ENTRY_CODE: u16 = 0xD20E;
-
-/// Parse the converted-object list: a u16 entry count at +0, then
-/// entries of u16 code + u32 value from +2 (stride 6). Entries with
-/// code 0xD20E are conversion events; the value is the new object's
-/// handle.
-pub fn parse_converted_list(bytes: &[u8]) -> Result<Vec<u32>, crate::Error> {
-    if bytes.len() < 2 {
-        return Err(crate::Error::BadConvertedList {
-            got: bytes.len(),
-            need: 2,
-        });
-    }
-    let count = u16::from_le_bytes(bytes[0..2].try_into().unwrap()) as usize;
-    let mut handles = Vec::with_capacity(count.min(64));
-    let mut off = 2;
-    for _ in 0..count {
-        if off + 6 > bytes.len() {
-            return Err(crate::Error::BadConvertedList {
-                got: bytes.len(),
-                need: off + 6,
-            });
-        }
-        let code = u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
-        let value = u32::from_le_bytes(bytes[off + 2..off + 6].try_into().unwrap());
-        if code == CONVERTED_ENTRY_CODE {
-            handles.push(value);
-        }
-        off += 6;
-    }
-    Ok(handles)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn object_info_blob_shape() {
-        let info = ObjectInfo::for_raw(0x12345678);
-        let bytes = info.to_bytes();
-        assert_eq!(bytes.len(), OBJECT_INFO_LEN);
-        assert_eq!(
-            u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-            OBJECT_FORMAT_RAF
-        );
-        assert_eq!(
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-            0x12345678
-        );
-        assert_eq!(bytes[0x34], 13);
-        let back = ObjectInfo::parse_standard(&bytes).unwrap();
-        assert_eq!(back.object_format, OBJECT_FORMAT_RAF);
-        assert_eq!(back.object_size, 0x12345678);
-        assert_eq!(back.filename, "FUP_FILE.dat");
-    }
-
-    #[test]
-    fn object_info_is_zero_outside_three_regions() {
-        let bytes = ObjectInfo::for_raw(0x1234).to_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            let in_storage = i < 4;
-            let in_format = (4..6).contains(&i);
-            let in_size = (8..12).contains(&i);
-            let in_name = (0x34..0x34 + 27).contains(&i);
-            if !in_storage && !in_format && !in_size && !in_name {
-                assert_eq!(b, 0, "byte {i:#x} should be zero, got {b:#x}");
-            }
-        }
-    }
-
-    #[test]
-    fn standard_object_info_parsed() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&0x00010001u32.to_le_bytes()); // storage id
-        b.extend_from_slice(&0x3000u16.to_le_bytes()); // object format
-        b.extend_from_slice(&0u16.to_le_bytes()); // protection
-        b.extend_from_slice(&12345u32.to_le_bytes()); // compressed size
-        b.extend_from_slice(&[0u8; 40]); // remaining fixed fields
-        b.extend(crate::ptp::encode_ptp_string("DSCF0001.JPG"));
-        let info = ObjectInfo::parse_standard(&b).unwrap();
-        assert_eq!(info.storage_id, 0x00010001);
-        assert_eq!(info.object_format, 0x3000);
-        assert_eq!(info.object_size, 12345);
-        assert_eq!(info.filename, "DSCF0001.JPG");
-    }
-
-    #[test]
-    fn kelvin_snaps_per_model() {
-        // Fine-step models round to the nearest 10 K.
-        assert_eq!(kelvin_for_model(5555, "X-T5"), 5560);
-        assert_eq!(kelvin_for_model(6321, "GFX100S"), 6320);
-        // Preset models snap to the nearest measured preset.
-        assert_eq!(kelvin_for_model(5555, "X-T30"), 5600);
-        assert_eq!(kelvin_for_model(4001, "X-T30"), 4000);
-        // Unknown models get the presets.
-        assert_eq!(kelvin_for_model(5555, "Some Future Body"), 5600);
-        // Out-of-range requests clamp into the honored range.
-        assert_eq!(kelvin_for_model(100, "X-T5"), 2500);
-        assert_eq!(kelvin_for_model(99999, "X-T30"), 10000);
-        // Model names normalize: hyphens and spaces disappear.
-        assert_eq!(kelvin_for_model(5321, "X-T30 II"), 5320);
-    }
 
     #[test]
     fn grain_codes_round_trip_all_five_states() {
@@ -754,20 +582,5 @@ mod tests {
         }
         assert_eq!(WhiteBalance::AutoWhite.wire(), 0x8020);
         assert_eq!(WhiteBalance::AutoAmbience.wire(), 0x8021);
-    }
-
-    #[test]
-    fn converted_list_parses_events() {
-        let raw = fixture_list();
-        let handles = parse_converted_list(&raw).unwrap();
-        assert_eq!(handles, vec![2]);
-    }
-
-    fn fixture_list() -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&1u16.to_le_bytes()); // one entry
-        b.extend_from_slice(&0xD20Eu16.to_le_bytes());
-        b.extend_from_slice(&2u32.to_le_bytes());
-        b
     }
 }

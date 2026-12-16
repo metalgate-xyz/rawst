@@ -33,7 +33,7 @@ pub use error::{Error, Result};
 pub use profile::{Profile, RawSettingsView, WhiteBalanceSource};
 
 use ops::ResponseCode;
-use ptp::DeviceInfo;
+use ptp::{DeviceInfo, ObjectInfo, parse_converted_list};
 use std::time::{Duration, Instant};
 
 /// How long a conversion may take before giving up. A camera that stops
@@ -187,7 +187,7 @@ impl Camera {
                 raf.len()
             ))
         })?;
-        let info = settings::ObjectInfo::for_raw(size).to_bytes();
+        let info = ObjectInfo::for_raw(size).to_bytes();
         self.send_data_ok(ops::FUJI_SEND_OBJECT_INFO, &[0, 0, 0], &info)?;
         self.send_data_ok(ops::FUJI_SEND_OBJECT, &[], raf)?;
         Ok(())
@@ -343,13 +343,13 @@ impl Camera {
     }
 
     /// ObjectInfo for a handle (standard PTP dataset).
-    pub fn object_info(&mut self, handle: u32) -> Result<settings::ObjectInfo> {
+    pub fn object_info(&mut self, handle: u32) -> Result<ObjectInfo> {
         let (_, data) = self.receive_data(
             ops::GET_OBJECT_INFO,
             &[handle],
             Duration::from_millis(usb::USB_TIMEOUT_MS),
         )?;
-        settings::ObjectInfo::parse_standard(&data)
+        ObjectInfo::parse_standard(&data)
     }
 
     // ===============================
@@ -466,7 +466,7 @@ impl Camera {
             &[ops::CONVERTED_LIST_SELECTOR],
             Duration::from_millis(CONVERTED_LIST_TIMEOUT_MS),
         )?;
-        settings::parse_converted_list(&data)
+        parse_converted_list(&data)
     }
 
     /// The camera's PTP DeviceInfo (standard op 0x1001).

@@ -1,11 +1,20 @@
-//! Capability lookup for the settings pane: resolves the camera's tether
-//! condition code to its property group in the vendored
-//! ConversionCaps.xml (decoded from XRFC.DAT, Application "Tether-RAW"),
-//! the table X RAW STUDIO itself filters its settings pane by.
+//! Capability lookup: the "which values does this body offer" concern
+//! of the settings model. Resolves the camera's tether condition code
+//! to its property group in the vendored ConversionCaps.xml (decoded
+//! from XRFC.DAT, Application "Tether-RAW"), the table X RAW STUDIO
+//! itself filters its settings pane by. This module answers
+//! vocabulary-only questions about a group — is an element offered,
+//! what variant labels it carries, which cameras and sensor
+//! generations the table covers — and nothing else: it does not know
+//! what a value means (the enums in the parent module), how a UI
+//! steps or snaps a field (the registry in `fields`), or what the
+//! wire carries (`profile`).
 //!
-//! The file is small and flat, so a targeted text scan suffices; no XML
-//! parser is pulled in for one lookup. The scan is a pure function of
-//! the vendored string and unit-testable without fixtures.
+//! The file is small and flat, so a targeted text scan suffices; no
+//! XML parser is pulled in for one lookup. The scan is a pure
+//! function of the vendored string and unit-testable without
+//! fixtures. The XML is embedded (`include_str!`): consumers need no
+//! runtime file, and the table has exactly one copy in the tree.
 
 /// The vendored ConversionCaps table, decoded from XRFC.DAT.
 pub const CAPS_XML: &str = include_str!("ConversionCaps.xml");
